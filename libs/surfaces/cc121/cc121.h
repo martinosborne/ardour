@@ -26,7 +26,6 @@
 #include <list>
 #include <map>
 #include <set>
-#include <glibmm/threads.h>
 
 #define ABSTRACT_UI_EXPORTS
 #include "pbd/abstract_ui.h"
@@ -41,13 +40,10 @@ namespace PBD {
 
 #include <midi++/types.h>
 
-//#include "pbd/signals.h"
-
-
 //#include "midi_byte_array.h"
 #include "control_protocol/types.h"
 
-#include "glibmm/main.h"
+#include <glibmm/main.h>
 
 namespace MIDI {
 	class Parser;
@@ -78,7 +74,7 @@ public:
 
 class CC121 : public ARDOUR::ControlProtocol, public AbstractUI<CC121Request> {
   public:
-	CC121 (ARDOUR::Session&);
+	CC121 (ARDOUR::Session&, ARDOUR::CPDeviceIdentifier const &);
 	virtual ~CC121();
 
 	int set_active (bool yn);

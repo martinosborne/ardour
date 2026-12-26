@@ -127,6 +127,7 @@ ARDOUR_UI::set_session (Session *s)
 
 	update_path_label ();
 	update_sample_rate ();
+	session_latency_updated (true);
 
 	if (!_session) {
 		/* Session option editor cannot exist across change-of-session */
@@ -208,6 +209,8 @@ ARDOUR_UI::set_session (Session *s)
 	_session->locations()->removed.connect (_session_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::handle_locations_change, this, _1), gui_context());
 	_session->config.ParameterChanged.connect (_session_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::session_parameter_changed, this, _1), gui_context ());
 
+	PresentationInfo::Change.connect (_session_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::update_ssc_status, this), gui_context());
+
 	/* Clocks are on by default after we are connected to a session, so show that here.
 	*/
 
@@ -287,9 +290,11 @@ ARDOUR_UI::unload_session (bool hide_stuff, bool force_unload)
 	{
 		// tear down session specific CPI (owned by rc_config_editor which can remain)
 		ControlProtocolManager& m = ControlProtocolManager::instance ();
-		for (std::list<ControlProtocolInfo*>::iterator i = m.control_protocol_info.begin(); i != m.control_protocol_info.end(); ++i) {
-			if (*i && (*i)->protocol && (*i)->protocol->has_editor ()) {
-				(*i)->protocol->tear_down_gui ();
+		for (auto const& cpi : m.control_protocol_infos ()) {
+			for (auto const & instance : cpi->instances) {
+				if (instance->has_editor ()) {
+					instance->tear_down_gui ();
+				}
 			}
 		}
 	}

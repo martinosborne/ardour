@@ -42,7 +42,9 @@ compiler_flags_dictionaries= {
         # Flags to use posix pipes between compiler stages
         'pipe' : '-pipe',
         # Flags for maximally optimized build
-        'full-optimization' : [ '-O3', '-fomit-frame-pointer', '-ffast-math', '-fstrength-reduce' ],
+        'full-optimization' : [ '-O3', '-fomit-frame-pointer', '-ffast-math', '-fno-finite-math-only', '-fstrength-reduce' ],
+        # Flags for DSP code, debug and optimized build
+        'dsp-optimization' : [ '-O3', '-ffast-math' ],
         # Flag to ensure that compiler error output includes column/line numbers
         'show-column' : '-fshow-column',
         # Flags required to build for x86 only (OS X feature)
@@ -85,19 +87,24 @@ compiler_flags_dictionaries= {
         'execstack': '',
         # force C++17
         'cxx17': ['-std=c++17'],
+        # mingw's version of /SUBSYSTEM:WINDOWS,
+        'mwindows': ['-mwindows'],
+        # mingw's default is -mconsole (/SUBSYSTEM:CONSOLE)
+        'mconsole': ['-mconsole'],
     },
     'msvc' : {
-        'debuggable' : ['/DDEBUG', '/Od', '/Z7', '/MDd', '/Gd', '/EHsc'],
+        'debuggable' : ['/Od', '/Z7', '/MDd', '/Gd', '/EHsc', '/JMC'],
         'linker-debuggable' : ['/DEBUG', '/INCREMENTAL' ],
-        'nondebuggable' : ['/DNDEBUG', '/Ob1', '/MD', '/Gd', '/EHsc'],
+        'nondebuggable' : ['/DNDEBUG', '/Ob2', '/MD', '/Gd', '/EHsc'],
         'profile' : ['/Oy-'],
         'silence-unused-arguments' : '',
         'sse' : '',
         'xsaveintrin' : '',
         'fpmath-sse' : '',
-        'xmmintrinsics' : '',
+        'xmmintrinsics' : ['/DUSE_XMMINTRIN'],
         'pipe' : '',
-        'full-optimization' : ['/O2'],
+        'full-optimization' : ['/O2', '/Oi', '/Ot', '/fp:fast', '/GS-', '/Gy', '/Gw', '/GF', '/favor:blend'],
+        'dsp-optimization' : ['/O2', '/fp:fast'],
         'no-frame-pointer' : '',
         'fast-math' : '',
         'strength-reduce' : '',
@@ -114,12 +121,17 @@ compiler_flags_dictionaries= {
         'strict' : '',
         'c99': '/TP',
         'attasm': '',
-        'avx': '',
+        'avx': '/arch:AVX2',
+        'avx512f': '/arch:AVX512',
+        # this is implied by AVX2 in MSVC
+        'fma': '/arch:AVX2',
         'neon': '',
         'pic': '',
         'c-anonymous-union': '',
         'execstack': '',
         'cxx17': ['/std:c++17'],
+        'mwindows': ['/SUBSYSTEM:WINDOWS', '/ENTRY:mainCRTStartup'],
+        'mconsole': ['/SUBSYSTEM:CONSOLE', '/ENTRY:mainCRTStartup'],
     },
 }
 
@@ -146,12 +158,12 @@ clang_dict['cxx-strict'] = [ '-ansi', '-Wnon-virtual-dtor', '-Woverloaded-virtua
 clang_dict['strict'] = ['-Wall', '-Wcast-align', '-Wextra', '-Wwrite-strings' ]
 clang_dict['generic-x86'] = [ '-arch', 'i386' ]
 clang_dict['generic-arm64'] = [ '-arch', 'arm64' ]
-clang_dict['full-optimization'] = [ '-O3', '-fomit-frame-pointer', '-ffast-math', ]
+clang_dict['full-optimization'] = [ '-O3', '-fomit-frame-pointer', '-ffast-math', '-fno-finite-math-only' ]
 compiler_flags_dictionaries['clang'] = clang_dict
 
 clang_darwin_dict = compiler_flags_dictionaries['clang'].copy()
 clang_darwin_dict['cxx-strict'] = [ '-ansi', '-Wnon-virtual-dtor', '-Woverloaded-virtual', ]
-clang_darwin_dict['full-optimization'] = [ '-O3', '-ffast-math']
+clang_darwin_dict['full-optimization'] = [ '-O3', '-ffast-math', '-fno-finite-math-only' ]
 compiler_flags_dictionaries['clang-darwin'] = clang_darwin_dict
 
 # Xcode 15 does not like our boost version, producing warnings from almost every file
@@ -389,6 +401,7 @@ children = [
         'share/patchfiles',
         'share/plugin_metadata',
         'share/scripts',
+        'share/us2400',
         'share/web_surfaces',
         # frontends
         'gtk2_ardour',
@@ -479,17 +492,23 @@ int main() { return 0; }''',
     conf.env['compiler_flags_dict'] = flags_dict
 
     if compiler_name == 'msvc':
-        compiler_flags.extend(['/nologo', '/FS', '/bigobj', '/JMC', '/FC',
-                               '/diagnostics:column', '/Zc:__cplusplus'])
-        linker_flags.extend(['/guard:cf'])
+        compiler_flags.extend(['/nologo', '/FS', '/bigobj', '/FC',
+                               '/diagnostics:column', '/Zc:__cplusplus',
+                               '/Zc:inline', '/Zc:throwingNew', '/cgthreads8'])
+        linker_flags.append('/guard:cf')
+        if not conf.env['DEBUG']:
+            linker_flags.append('/OPT:REF,ICF')
 
     autowaf.set_basic_compiler_flags (conf,flags_dict)
 
     if conf.options.asan:
-        conf.check_cxx(cxxflags=["-fsanitize=address", "-fno-omit-frame-pointer"], linkflags=["-fsanitize=address"])
-        cxx_flags.append('-fsanitize=address')
-        cxx_flags.append('-fno-omit-frame-pointer')
-        linker_flags.append('-fsanitize=address')
+        if conf.check_cxx(cxxflags=["-fsanitize=address", "-fno-omit-frame-pointer"], linkflags=["-fsanitize=address"], mandatory = False):
+            cxx_flags.append('-fsanitize=address')
+            cxx_flags.append('-fno-omit-frame-pointer')
+            linker_flags.append('-fsanitize=address')
+        elif conf.check_cxx(cxxflags=["-fsanitize=address"], linkflags=["-fsanitize=address"]):
+            cxx_flags.append('-fsanitize=address')
+            linker_flags.append('-fsanitize=address')
 
     if conf.options.tsan:
         conf.check_cxx(cxxflags=["-fsanitize=thread", "-fno-omit-frame-pointer"], linkflags=["-fsanitize=thread"])
@@ -534,7 +553,7 @@ int main() { return 0; }''',
             if re.search ('x86_64-w64', str(conf.env['CC'])) is not None:
                 conf.define ('FPU_AVX_FMA_SUPPORT', 1)
                 conf.define ('FPU_AVX512F_SUPPORT', 1)
-        elif conf.env['build_target'] == 'i386' or conf.env['build_target'] == 'i686' or conf.env['build_target'] == 'x86_64':
+        elif conf.env['build_target'] == 'i386' or conf.env['build_target'] == 'i686' or conf.env['build_target'] == 'x86_64' or conf.env['build_target'] == 'msvc':
             conf.check_cxx(fragment = "#include <immintrin.h>\nint main(void) { __m512 a; _mm512_abs_ps(a); _mm512_fmadd_ps(a, a, a); (void) _mm512_reduce_min_ps(a); (void)_mm512_reduce_max_ps(a); return 0; }\n",
                            features  = ['cxx'],
                            cxxflags  = [ conf.env['compiler_flags_dict']['avx512f'], conf.env['compiler_flags_dict']['fma'], conf.env['compiler_flags_dict']['avx'] ],
@@ -573,7 +592,7 @@ int main() { return 0; }''',
             # C++17 removes 'unary_function' and 'binary_function' this breaks older boost versions
             # prior to boost 1.81.0
             cxx_flags.append('-D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION')
-        else:
+        elif compiler_name != 'msvc':
             cxx_flags.append('-DBOOST_NO_AUTO_PTR')
 
     if (is_clang and platform == "darwin"):
@@ -590,7 +609,6 @@ int main() { return 0; }''',
         # the compile-time presence of the macro _LP64 is used to
         # distinguish 32 and 64 bit assembler
         #
-
         if not (opt.arm64 or conf.env['build_target'] == 'armhf' and conf.env['build_target'] == 'aarch64'):
             compiler_flags.append ("-DARCH_X86")
 
@@ -634,6 +652,12 @@ int main() { return 0; }''',
                 compiler_flags.append(flags_dict['xsaveintrin'])
                 compiler_flags.append('-fno-inline-functions')
 
+        if (conf.env['build_target'] == 'msvc'):
+            if (re.search ("(x86_64|AMD64)", cpu) is not None):
+                # on Windows sse is supported by 64 bit platforms only
+                build_host_supports_sse = True
+
+
     # end of processor-specific section
 
     # optimization section
@@ -641,7 +665,7 @@ int main() { return 0; }''',
         if sys.platform == 'darwin':
             compiler_flags.append("-DBUILD_VECLIB_OPTIMIZATIONS")
             conf.env.append_value('LINKFLAGS_OSX', ['-framework', 'Accelerate'])
-        elif conf.env['build_target'] == 'i686' or conf.env['build_target'] == 'x86_64':
+        elif conf.env['build_target'] == 'i686' or conf.env['build_target'] == 'x86_64' or conf.env['build_target'] == 'msvc':
             compiler_flags.append ("-DBUILD_SSE_OPTIMIZATIONS")
         elif conf.env['build_target'] == 'mingw':
             # usability of the 64 bit windows assembler depends on the compiler target,
@@ -957,9 +981,10 @@ def configure(conf):
         conf.load('clang_compilation_database')
 
     if Options.options.dist_target == 'msvc':
-        conf.env['MSVC_VERSIONS'] = ['msvc 10.0', 'msvc 9.0', 'msvc 8.0', 'msvc 7.1', 'msvc 7.0', 'msvc 6.0', ]
         conf.env['MSVC_TARGETS'] = ['x64']
         conf.load('msvc')
+        conf.find_program('llvm-nm', var = 'llvm_nm')
+        conf.load('gendef', tooldir = 'tools')
 
     if Options.options.debug and not Options.options.keepflags:
         # Nuke user CFLAGS/CXXFLAGS if debug is set (they likely contain -O3, NDEBUG, etc)
@@ -1037,7 +1062,7 @@ def configure(conf):
 
     # set explicit LIBDIR, otherwise mingw/windows builds use
     # conf.env.LIBDIR = conf.env.BINDIR and `waf install` fails
-    # because $BINDIR/ardour6 is the main binary, and $LIBDIR/ardour6/ a directory
+    # because $BINDIR/ardourN is the main binary, and $LIBDIR/ardourN/ a directory
     if Options.options.libdir:
         conf.env.LIBDIR = Options.options.libdir
 
@@ -1070,15 +1095,12 @@ def configure(conf):
         #conf.env.append_value('LINKFLAGS_OSX', "-sysroot /Developer/SDKs/MacOSX10.4u.sdk")
         #conf.env.append_value('LINKFLAGS_OSX', "-sysroot /Developer/SDKs/MacOSX10.4u.sdk")
 
-        conf.env.append_value('CXXFLAGS_OSX', "-msse")
-        conf.env.append_value('CFLAGS_OSX', "-msse")
-        conf.env.append_value('CXXFLAGS_OSX', "-msse2")
-        conf.env.append_value('CFLAGS_OSX', "-msse2")
-        #
-        #       TODO: The previous sse flags NEED to be based
-        #       off processor type.  Need to add in a check
-        #       for that.
-        #
+        if not Options.options.arm64 and PLATFORM.uname()[4] not in ['arm64', 'aarch64']:
+            conf.env.append_value('CXXFLAGS_OSX', "-msse")
+            conf.env.append_value('CFLAGS_OSX', "-msse")
+            conf.env.append_value('CXXFLAGS_OSX', "-msse2")
+            conf.env.append_value('CFLAGS_OSX', "-msse2")
+
         conf.env.append_value('LINKFLAGS_OSX', ['-framework', 'AppKit'])
         conf.env.append_value('LINKFLAGS_OSX', ['-framework', 'CoreAudio'])
         conf.env.append_value('LINKFLAGS_OSX', ['-framework', 'CoreAudioKit'])
@@ -1212,11 +1234,24 @@ int main () { int x = SFC_RF64_AUTO_DOWNGRADE; return 0; }
         conf.env.append_value('CXXFLAGS', "-DHAVE_RF64_RIFF")
         conf.env.append_value('CFLAGS', "-DHAVE_RF64_RIFF")
 
+    if Options.options.dist_target in ('msvc', 'mingw'):
+        conf.env.append_value('CFLAGS', '-DPLATFORM_WINDOWS')
+        conf.env.append_value('CXXFLAGS', '-DPLATFORM_WINDOWS')
+        conf.env.append_value('CFLAGS', '-DWIN32_LEAN_AND_MEAN')
+        conf.env.append_value('CXXFLAGS', '-DWIN32_LEAN_AND_MEAN')
+        conf.define ('WINDOWS', 1)
+        conf.env.append_value('LIB', 'ws2_32')
+        conf.env.append_value('LIB', 'winmm')
+        # TODO this should only be necessary for a debug build
+        conf.env.append_value('LIB', 'dbghelp')
+        # work around GdkDrawable BitBlt performance issue on windows
+        # see http://gareus.org/wiki/ardour_windows_gdk_and_cairo
+        conf.env.append_value('CFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
+        conf.env.append_value('CXXFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
+
     if Options.options.dist_target == 'mingw':
         Options.options.no_fpu_optimization = False
-        conf.env.append_value('CFLAGS', '-DPLATFORM_WINDOWS')
         conf.env.append_value('CFLAGS', '-DCOMPILER_MINGW')
-        conf.env.append_value('CXXFLAGS', '-DPLATFORM_WINDOWS')
         conf.env.append_value('CXXFLAGS', '-DCOMPILER_MINGW')
         if conf.options.cxx17:
             conf.env.append_value('CFLAGS', '-D_USE_MATH_DEFINES')
@@ -1226,21 +1261,12 @@ int main () { int x = SFC_RF64_AUTO_DOWNGRADE; return 0; }
         conf.env.append_value('LIB', 'pthread')
         # needed for at least libsmf
         conf.check_cc(function_name='htonl', header_name='winsock2.h', lib='ws2_32')
-        conf.env.append_value('LIB', 'ws2_32')
-        conf.env.append_value('LIB', 'winmm')
         if Options.options.program_name.lower().startswith('mixbus'):
             conf.env.append_value('LIB', 'ole32')
             conf.env.append_value('LIB', 'uuid')
         # needed for mingw64 packages, not harmful on normal mingw build
         conf.env.append_value('LIB', 'intl')
-        # TODO this should only be necessary for a debug build
-        conf.env.append_value('LIB', 'dbghelp')
 
-        # work around GdkDrawable BitBlt performance issue on windows
-        # see http://gareus.org/wiki/ardour_windows_gdk_and_cairo
-        conf.env.append_value('CFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
-        conf.env.append_value('CXXFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
-        conf.define ('WINDOWS', 1)
 
         have_ptw_semaphore = conf.check_cc(fragment = '''
 #include <pthread.h>
@@ -1259,25 +1285,27 @@ int main () { return 0; }
         #    conf.env.append_value('CFLAGS', '-DUSE_PTW32_SEMAPHORE')
         #    conf.env.append_value('CXXFLAGS', '-DUSE_PTW32_SEMAPHORE')
 
+        # Check if GCC was built with native TLS support
+        # gcc -v prints configure flags to stderr, not stdout
+        gcc_config = subprocess.run([str(conf.env['CC'][0]), '-v'], capture_output=True, text=True).stderr
+        have_native_tls = '--enable-tls' in gcc_config
+
+        if have_native_tls:
+            conf.define('MINGW_NATIVE_TLS', 1)
+
     if Options.options.dist_target == 'msvc':
-        conf.env.append_value('CFLAGS', '-DPLATFORM_WINDOWS')
         conf.env.append_value('CFLAGS', '-DCOMPILER_MSVC')
-        conf.env.append_value('CXXFLAGS', '-DPLATFORM_WINDOWS')
         conf.env.append_value('CXXFLAGS', '-DCOMPILER_MSVC')
-        # work around GdkDrawable BitBlt performance issue on windows
-        # see http://gareus.org/wiki/ardour_windows_gdk_and_cairo
-        conf.env.append_value('CFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
-        conf.env.append_value('CXXFLAGS', '-DUSE_CAIRO_IMAGE_SURFACE')
-        conf.env.append_value('LIB', 'pthreadVC3')
-        conf.env.append_value('LIB', 'Ws2_32')
+        conf.env.append_value('CFLAGS', '-D_USE_MATH_DEFINES')
+        conf.env.append_value('CXXFLAGS', '-D_USE_MATH_DEFINES')
+        if conf.env['DEBUG']:
+            conf.env.append_value('LIB', 'pthreadVC3d')
+        else:
+            conf.env.append_value('LIB', 'pthreadVC3')
         conf.env.append_value('LIB', 'Advapi32')
         conf.env.append_value('LIB', 'Shell32')
-        conf.env.append_value('LIB', 'Winmm')
-        conf.env.append_value('LIB', 'Dbghelp')
         conf.env.append_value('LIB', 'User32')
         conf.env.append_value('LIB', 'Kernel32')
-        # MORE STUFF PROBABLY NEEDED HERE
-        conf.define ('WINDOWS', 1)
 
     have_int128_support = conf.check_cc(fragment = '''
 int main () { __int128 x = 0; return 0; }
@@ -1538,6 +1566,7 @@ const char* const ardour_config_info = "\\n\\
     write_config_text('LV2 extensions',        conf.is_defined('LV2_EXTENDED'))
     write_config_text('LXVST support',         conf.is_defined('LXVST_SUPPORT'))
     write_config_text('Mac VST support',       conf.is_defined('MACVST_SUPPORT'))
+    write_config_text('MinGW Native TLS',      conf.is_defined('MINGW_NATIVE_TLS'))
     write_config_text('NI-Maschine',           opts.maschine)
     write_config_text('OGG',                   conf.is_defined('HAVE_OGG'))
     write_config_text('Phone home',            conf.is_defined('PHONE_HOME'))
@@ -1616,7 +1645,7 @@ def build(bld):
         bld.recurse('libs/appleutility')
     elif re.search ("openbsd", sys.platform) is not None:
         pass
-    elif bld.env['build_target'] != 'mingw':
+    elif bld.env['build_target'] not in ('mingw', 'msvc'):
         bld.recurse('tools/sanity_check')
 
         obj              = bld(features = 'subst')
@@ -1627,6 +1656,18 @@ def build(bld):
 
     for i in children:
         bld.recurse(i)
+
+    if bld.env['build_target'] == 'msvc': #For using .def generator
+        gendef_targets = ['libydk-pixbuf', 'libydk', 'libytk', 'libztkmm', 'libydkmm', 'libytkmm', 'libaaf']
+        if not Options.options.use_lld:
+            gendef_targets += ['libardourvampplugins', 'libardourvamppyin']
+
+        for name in gendef_targets:
+            tgen = bld.get_tgen_by_name(name) # Waf 'features' can be a list or a space separated string depending on the target
+            if isinstance(tgen.features, list):
+                tgen.features.append('gendef')
+            else:
+                tgen.features += ' gendef'
 
     if bld.is_defined ('BEATBOX'):
         bld.recurse('tools/bb')

@@ -114,7 +114,7 @@ AudioClock::AudioClock (const string& clock_name, bool transient, const string& 
 	set_widget_name (widget_name);
 
 	_mode = BBT; /* lie to force mode switch */
-	set_mode (Timecode);
+	AudioClock::set_mode (Timecode);
 
 	if (!transient) {
 		clocks.push_back (this);
@@ -219,10 +219,6 @@ AudioClock::set_colors ()
 
 	/* rescale for Pango colors ... sigh */
 
-	r = lrint (r * 65535.0);
-	g = lrint (g * 65535.0);
-	b = lrint (b * 65535.0);
-
 	UINT_TO_RGBA (text_color, &r, &g, &b, &a);
 	r = lrint ((r/255.0) * 65535.0);
 	g = lrint ((g/255.0) * 65535.0);
@@ -246,6 +242,9 @@ AudioClock::set_colors ()
 	} else {
 		_layout->set_attributes (editing_attributes);
 	}
+
+	/* text colors won't update if only the attributes are updated */
+	_layout->set_text (_layout->get_text ());
 
 	queue_draw ();
 }
@@ -501,7 +500,7 @@ AudioClock::end_edit (bool modify)
 			break;
 
 		case Seconds:
-			/* fallthrough */
+			[[fallthrough]];
 		case Samples:
 			if (edit_string.length() < 1) {
 				edit_string = pre_edit_string;
@@ -1031,6 +1030,7 @@ AudioClock::set_slave_info ()
 
 		switch (tm->type()) {
 		case Engine:
+		case WallClock:
 			_left_btn.set_text (tm->name(), true);
 			_right_btn.set_text ("", true);
 			break;
@@ -1402,7 +1402,7 @@ AudioClock::set_session (Session *s)
 
 				AudioClock::Mode amode;
 				if ((*i)->get_property (X_("mode"), amode)) {
-					set_mode (amode);
+					AudioClock::set_mode (amode);
 				}
 				bool on;
 				if ((*i)->get_property (X_("on"), on)) {

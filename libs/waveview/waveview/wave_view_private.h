@@ -21,6 +21,7 @@
 
 #include <deque>
 
+#include "pbd/mutex.h"
 #include "pbd/pthread_utils.h"
 #include "waveview/wave_view.h"
 
@@ -57,6 +58,9 @@ public: // member variables
 	WaveView::Shape       shape;
 	double                gradient_depth;
 	double                start_shift;
+	bool                  envelope_active;
+	uint64_t              envelope_timestamp;
+	bool                  envelope_shifting;
 
 private: // member variables
 
@@ -154,7 +158,9 @@ public: // methods
 		        outline_color == other.outline_color && zero_color == other.zero_color &&
 		        clip_color == other.clip_color && show_zero == other.show_zero &&
 		        logscaled == other.logscaled && shape == other.shape &&
-		        gradient_depth == other.gradient_depth);
+		        gradient_depth == other.gradient_depth &&
+		        envelope_active == other.envelope_active &&
+		        envelope_timestamp == other.envelope_timestamp);
 		// region_start && start_shift??
 	}
 
@@ -339,9 +345,8 @@ private:
 	bool _quit;
 	WaveViewThreadList _threads;
 
-
-	mutable Glib::Threads::Mutex _queue_mutex;
-	Glib::Threads::Cond _cond;
+	mutable PBD::Mutex _queue_mutex;
+	PBD::Cond          _cond;
 
 	typedef std::deque<std::shared_ptr<WaveViewDrawRequest> > DrawRequestQueueType;
 	DrawRequestQueueType _queue;

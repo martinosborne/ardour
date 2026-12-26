@@ -28,8 +28,6 @@
 #include <algorithm>
 #include <sstream>
 
-#include <glibmm/threads.h>
-
 #include "pbd/types_convert.h"
 #include "pbd/xml++.h"
 
@@ -70,7 +68,6 @@ namespace ARDOUR {
 		PBD::PropertyDescriptor<bool> right_of_split;
 		PBD::PropertyDescriptor<bool> hidden;
 		PBD::PropertyDescriptor<bool> position_locked;
-		PBD::PropertyDescriptor<bool> valid_transients;
 		PBD::PropertyDescriptor<timepos_t> start;
 		PBD::PropertyDescriptor<timecnt_t> length;
 		PBD::PropertyDescriptor<double> beat;
@@ -89,8 +86,11 @@ namespace ARDOUR {
 		PBD::PropertyDescriptor<bool> region_tempo;
 		PBD::PropertyDescriptor<bool> region_meter;
 
+		PBD::PropertyDescriptor<std::shared_ptr<AnalysisFeatureList>> user_transients;
+
 /* these properties are used as a convenience for announcing changes to state, but aren't stored as properties */
 		PBD::PropertyDescriptor<Temporal::TimeDomain> time_domain;
+		PBD::PropertyDescriptor<bool> valid_transients;
 
 	}
 }
@@ -103,7 +103,7 @@ uint64_t Region::_retained_take_cnt = 0;
 uint64_t Region::_next_group_id     = 0;
 
 std::map<uint64_t, uint64_t> Region::_operation_rgroup_map;
-Glib::Threads::Mutex         Region::_operation_rgroup_mutex;
+PBD::Mutex         Region::_operation_rgroup_mutex;
 
 /* access the group-id for an operation on a region, honoring the existing region's group status */
 uint64_t
@@ -125,7 +125,7 @@ Region::get_region_operation_group_id (uint64_t old_region_group, RegionOperatio
 	/* since the GUI is single-threaded, and it's hard/impossible to edit
 	 * during a rec-stop, this 'should' never be contentious
 	 */
-	Glib::Threads::Mutex::Lock lm (_operation_rgroup_mutex);
+	PBD::Mutex::Lock lm (_operation_rgroup_mutex);
 
 	/* if a region group has not been assigned for this key, assign one */
 	if (_operation_rgroup_map.find (region_group_key) == _operation_rgroup_map.end ()) {
@@ -202,6 +202,8 @@ Region::make_property_quarks ()
 	DEBUG_TRACE (DEBUG::Properties, string_compose ("quark for region_tempo = %1\n", Properties::region_tempo.property_id));
 	Properties::region_meter.property_id = g_quark_from_static_string (X_("region-meter"));
 	DEBUG_TRACE (DEBUG::Properties, string_compose ("quark for region_meter = %1\n", Properties::region_meter.property_id));
+	Properties::user_transients.property_id = g_quark_from_static_string (X_("user-transients"));
+	DEBUG_TRACE (DEBUG::Properties, string_compose ("quark for user_transients = %1\n", Properties::user_transients.property_id));
 }
 
 void
@@ -222,7 +224,7 @@ Region::register_properties ()
 	add_property (_right_of_split);
 	add_property (_hidden);
 	add_property (_position_locked);
-	add_property (_valid_transients);
+	add_property (_user_transients);
 	add_property (_start);
 	add_property (_length);
 	add_property (_sync_position);
@@ -240,10 +242,10 @@ Region::register_properties ()
 	  _sync_marked (Properties::sync_marked, false) \
 	, _left_of_split (Properties::left_of_split, false) \
 	, _right_of_split (Properties::right_of_split, false) \
-	, _valid_transients (Properties::valid_transients, false) \
 	, _start (Properties::start, (s)) \
 	, _length (Properties::length, (l)) \
 	, _sync_position (Properties::sync_position, (s)) \
+	, _user_transients (Properties::user_transients, std::shared_ptr<AnalysisFeatureList> (new AnalysisFeatureList ())) \
 	, _transient_user_start (0) \
 	, _transient_analysis_start (0) \
 	, _transient_analysis_end (0) \
@@ -271,11 +273,10 @@ Region::register_properties ()
      	  _sync_marked (Properties::sync_marked, other->_sync_marked) \
 	, _left_of_split (Properties::left_of_split, other->_left_of_split) \
 	, _right_of_split (Properties::right_of_split, other->_right_of_split) \
-	, _valid_transients (Properties::valid_transients, other->_valid_transients) \
 	, _start(Properties::start, other->_start) \
 	, _length(Properties::length, other->_length) \
 	, _sync_position(Properties::sync_position, other->_sync_position) \
-	, _user_transients (other->_user_transients) \
+	, _user_transients (Properties::user_transients, std::shared_ptr<AnalysisFeatureList> (new AnalysisFeatureList (*other->_user_transients.val()))) \
 	, _transient_user_start (other->_transient_user_start) \
 	, _transients (other->_transients) \
 	, _transient_analysis_start (other->_transient_analysis_start) \
@@ -303,6 +304,7 @@ Region::register_properties ()
 /* derived-from-derived constructor (no sources in constructor) */
 Region::Region (Session& s, timepos_t const & start, timecnt_t const & length, const string& name, DataType type)
 	: SessionObject(s, name)
+	, ScaleProvider (&s)
 	, _type (type)
 	, _fx_latency (0)
 	, _fx_tail (0)
@@ -321,6 +323,7 @@ Region::Region (Session& s, timepos_t const & start, timecnt_t const & length, c
 /** Basic Region constructor (many sources) */
 Region::Region (const SourceList& srcs)
 	: SessionObject(srcs.front()->session(), "toBeRenamed")
+	, ScaleProvider (&srcs.front()->session())
 	, _type (srcs.front()->type())
 	, _fx_latency (0)
 	, _fx_tail (0)
@@ -343,6 +346,7 @@ Region::Region (const SourceList& srcs)
 /** Create a new Region from an existing one */
 Region::Region (std::shared_ptr<const Region> other)
 	: SessionObject(other->session(), other->name())
+	, ScaleProvider (&other->session())
 	, _type (other->data_type())
 	, _fx_latency (0)
 	, _fx_tail (0)
@@ -404,6 +408,7 @@ Region::Region (std::shared_ptr<const Region> other)
  */
 Region::Region (std::shared_ptr<const Region> other, timecnt_t const & offset)
 	: SessionObject(other->session(), other->name())
+	, ScaleProvider (&other->session())
 	, _type (other->data_type())
 	, _fx_latency (0)
 	, _fx_tail (0)
@@ -452,6 +457,7 @@ Region::Region (std::shared_ptr<const Region> other, timecnt_t const & offset)
 /** Create a copy of @p other but with different sources. Used by filters */
 Region::Region (std::shared_ptr<const Region> other, const SourceList& srcs)
 	: SessionObject (other->session(), other->name())
+	, ScaleProvider (&other->session())
 	, _type (srcs.front()->type())
 	, _fx_latency (0)
 	, _fx_tail (0)
@@ -1421,6 +1427,7 @@ Region::state () const
 		if (!strcmp(i->second->property_name(), (const char*)"FadeOut")) continue;
 		if (!strcmp(i->second->property_name(), (const char*)"InverseFadeIn")) continue;
 		if (!strcmp(i->second->property_name(), (const char*)"InverseFadeOut")) continue;
+		if (!strcmp(i->second->property_name(), (const char*)"user-transients") && _user_transients->empty ()) continue;
 		i->second->get_value (*node);
 	}
 
@@ -1485,7 +1492,7 @@ Region::state () const
 	}
 
 	{
-		Glib::Threads::RWLock::ReaderLock lm (_fx_lock);
+		PBD::RWLock::ReaderLock lm (_fx_lock);
 		for (auto const & p : _plugins) {
 			node->add_child_nocopy (p->get_state ());
 		}
@@ -1604,13 +1611,8 @@ Region::_set_state (const XMLNode& node, int version, PropertyChange& what_chang
 		}
 	}
 
-	// saved property is invalid, region-transients are not saved
-	if (_user_transients.size() == 0){
-		_valid_transients = false;
-	}
-
 	{
-		Glib::Threads::RWLock::WriterLock lm (_fx_lock);
+		PBD::RWLock::WriterLock lm (_fx_lock);
 		bool changed = !_plugins.empty ();
 
 		for (auto const& rfx : _plugins) {
@@ -1654,7 +1656,7 @@ Region::derive_properties (bool with_times, bool with_envelope) const
 	plist.remove (Properties::automatic);
 	plist.remove (Properties::sync_marked);
 	plist.remove (Properties::left_of_split);
-	plist.remove (Properties::valid_transients);
+	plist.remove (Properties::user_transients);
 	plist.remove (Properties::whole_file);
 	if (!with_envelope) {
 		plist.remove (Properties::envelope);
@@ -1671,6 +1673,7 @@ Region::suspend_property_changes ()
 {
 	Stateful::suspend_property_changes ();
 	_last_length = _length;
+	_last_start = _start;
 }
 
 void
@@ -1723,8 +1726,8 @@ Region::overlap_equivalent (std::shared_ptr<const Region> other) const
 bool
 Region::enclosed_equivalent (std::shared_ptr<const Region> other) const
 {
-	return ((position() >= other->position() && end() <= other->end()) ||
-	        (position() <= other->position() && end() >= other->end()));
+	return ((position() >= other->position() && end_position() <= other->end_position()) ||
+	        (position() <= other->position() && end_position() >= other->end_position()));
 }
 
 bool
@@ -1790,7 +1793,7 @@ Region::master_source_names ()
 void
 Region::set_master_sources (const SourceList& srcs)
 {
-	Glib::Threads::Mutex::Lock lx (_source_list_lock);
+	PBD::Mutex::Lock lx (_source_list_lock);
 	for (SourceList::const_iterator i = _master_sources.begin (); i != _master_sources.end(); ++i) {
 		(*i)->dec_use_count ();
 	}
@@ -2041,7 +2044,7 @@ Region::maybe_invalidate_transients ()
 	bool changed = !_onsets.empty();
 	_onsets.clear ();
 
-	if (_valid_transients || changed) {
+	if (changed) {
 		send_change (PropertyChange (Properties::valid_transients));
 		return;
 	}
@@ -2053,11 +2056,11 @@ Region::transients (AnalysisFeatureList& afl)
 	int cnt = afl.empty() ? 0 : 1;
 
 	Region::merge_features (afl, _onsets, position_sample());
-	Region::merge_features (afl, _user_transients, position_sample() + _transient_user_start - start_sample());
+	Region::merge_features (afl, *_user_transients.val(), position_sample() + _transient_user_start - start_sample());
 	if (!_onsets.empty ()) {
 		++cnt;
 	}
-	if (!_user_transients.empty ()) {
+	if (!_user_transients->empty ()) {
 		++cnt;
 	}
 	if (cnt > 1) {
@@ -2070,8 +2073,7 @@ Region::transients (AnalysisFeatureList& afl)
 bool
 Region::has_transients () const
 {
-	if (!_user_transients.empty ()) {
-		assert (_valid_transients);
+	if (!_user_transients->empty ()) {
 		return true;
 	}
 	if (!_onsets.empty ()) {
@@ -2134,25 +2136,25 @@ Region::get_cue_markers (CueMarkers& cues, bool abs) const
 void
 Region::move_cue_marker (CueMarker const & cm, timepos_t const & region_relative_position)
 {
-	for (SourceList::const_iterator s = _sources.begin (); s != _sources.end(); ++s) {
-		(*s)->move_cue_marker (cm, region_relative_position + start());
+	for (auto const & src : _sources) {
+		src->move_cue_marker (cm, region_relative_position + start());
 	}
 }
 
 void
 Region::rename_cue_marker (CueMarker& cm, std::string const & str)
 {
-	for (SourceList::const_iterator s = _sources.begin (); s != _sources.end(); ++s) {
-		(*s)->rename_cue_marker (cm, str);
+	for (auto const & src : _sources) {
+		src->rename_cue_marker (cm, str);
 	}
 }
 
 void
 Region::drop_sources ()
 {
-	Glib::Threads::Mutex::Lock lx (_source_list_lock);
-	for (SourceList::const_iterator i = _sources.begin (); i != _sources.end(); ++i) {
-		(*i)->dec_use_count ();
+	PBD::Mutex::Lock lx (_source_list_lock);
+	for (auto const & src : _sources) {
+		src->dec_use_count ();
 	}
 
 	_sources.clear ();
@@ -2168,12 +2170,12 @@ Region::drop_sources ()
 void
 Region::use_sources (SourceList const & s)
 {
-	Glib::Threads::Mutex::Lock lx (_source_list_lock);
-	for (SourceList::const_iterator i = s.begin (); i != s.end(); ++i) {
-		_sources.push_back (*i);
-		(*i)->inc_use_count ();
-		_master_sources.push_back (*i);
-		(*i)->inc_use_count ();
+	PBD::Mutex::Lock lx (_source_list_lock);
+	for (auto const & src : s) {
+		_sources.push_back (src);
+		src->inc_use_count ();
+		_master_sources.push_back (src);
+		src->inc_use_count ();
 	}
 	subscribe_to_source_drop ();
 }
@@ -2285,11 +2287,19 @@ Region::position_time_domain() const
 }
 
 timepos_t
-Region::end() const
+Region::end_position() const
 {
 	/* one day we might want to enforce _position, _start and _length (or
 	   some combination thereof) all being in the same time domain.
 	*/
+
+	/* This looks a bit strange until you recall that _length.val() is a
+	   timecnt_t, which has a position AND a duration, and can thus calculate
+	   its own "end". The return value is the (exclusive) end of the region
+	   **on the tineline** (i.e. based on the position that is a part of
+	   the timecnt_t).
+	*/
+
 	return _length.val().end();
 }
 
@@ -2462,7 +2472,7 @@ Region::add_plugin (std::shared_ptr<RegionFxPlugin> rfx, std::shared_ptr<RegionF
 void
 Region::reorder_plugins (RegionFxList const& new_order)
 {
-	Glib::Threads::RWLock::WriterLock lm (_fx_lock);
+	PBD::RWLock::WriterLock lm (_fx_lock);
 
 	RegionFxList                 as_it_will_be;
 	RegionFxList::iterator       oiter = _plugins.begin ();
@@ -2610,4 +2620,20 @@ Region::meter() const
 		return std::optional<Temporal::Meter>();
 	}
 	return tmap->meter_at (0);
+}
+
+bool
+Region::transient () const
+{
+	for (auto const & src : _sources) {
+		if (src->transient()) {
+			return true;
+		}
+	}
+	for (auto const & src : _master_sources) {
+		if (src->transient()) {
+			return true;
+		}
+	}
+	return false;
 }

@@ -34,16 +34,6 @@
 
 #include <time.h>
 
-/* need _BSD_SOURCE to get timersub macros */
-
-#ifdef _BSD_SOURCE
-#include <sys/time.h>
-#else
-#define _BSD_SOURCE
-#include <sys/time.h>
-#undef _BSD_SOURCE
-#endif
-
 #include <list>
 #include <cmath>
 
@@ -225,7 +215,6 @@ public:
 	void load_from_application_api (const std::string& path);
 	void finish();
 
-	int copy_demo_sessions ();
 	int load_session (const std::string& path, const std::string& snapshot, std::string mix_template = std::string());
 	bool session_load_in_progress;
 	int build_session (std::string const& path, std::string const& snapshot, std::string const& session_template, ARDOUR::BusProfile const&, bool from_startup_fsm, bool unnamed, Temporal::TimeDomain domain);
@@ -283,6 +272,7 @@ public:
 
 	PublicEditor&	  the_editor() { return *editor;}
 	Mixer_UI* the_mixer() { return mixer; }
+	TriggerPage* the_trigger_page() { return trigger_page; }
 
 	Gtk::Menu* shared_popup_menu ();
 
@@ -432,23 +422,26 @@ protected:
 	void monitor_cut_all ();
 	void monitor_mono ();
 
-	void toggle_auto_play ();
-	void toggle_auto_input ();
-	void toggle_punch ();
 	void unset_dual_punch ();
 	bool ignore_dual_punch;
-	void toggle_punch_in ();
-	void toggle_punch_out ();
 	void toggle_session_monitoring_in ();
 	void toggle_session_monitoring_disk ();
 	void show_loop_punch_ruler_and_disallow_hide ();
 	void reenable_hide_loop_punch_ruler_if_appropriate ();
-	void toggle_auto_return ();
-	void toggle_click ();
-	void toggle_click_on_rec ();
 	void toggle_session_auto_loop ();
 	void toggle_rc_options_window ();
 	void toggle_session_options_window ();
+
+	void punch_in_action_toggled ();
+	void punch_out_action_toggled ();
+	void punch_action_toggled ();
+	void auto_return_action_toggled ();
+	void auto_play_action_toggled ();
+	void auto_input_action_toggled ();
+	void click_action_toggled ();
+	void click_on_rec_action_toggled ();
+	void follow_edits_action_toggled ();
+
 
 private:
 
@@ -537,8 +530,6 @@ private:
 	/* Transport Control */
 
 	Gtk::Table               tabbables_table;
-
-	void toggle_follow_edits ();
 
 	void set_transport_controllable_state (const XMLNode&);
 	XMLNode& get_transport_controllable_state ();
@@ -881,5 +872,8 @@ private:
 	bool _loading_session;
 
 	PBD::ScopedConnectionList clock_state_connection;
+
+	PBD::ScopedConnection ssc_connection;
+	void update_ssc_status ();
 };
 

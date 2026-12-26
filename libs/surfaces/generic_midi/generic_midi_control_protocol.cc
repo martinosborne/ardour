@@ -29,7 +29,9 @@
 
 #ifdef COMPILER_MSVC
 #include <io.h> // Microsoft's nearest equivalent to <unistd.h>
+#ifndef WAF_BUILD
 #include <ardourext/misc.h>
+#endif
 #else
 #include <regex.h>
 #endif
@@ -76,9 +78,17 @@ using namespace PBD;
 using namespace Glib;
 using namespace std;
 
-GenericMidiControlProtocol::GenericMidiControlProtocol (Session& s)
-	: ControlProtocol (s, _("Generic MIDI"))
-	, AbstractUI<GenericMIDIRequest> (name())
+std::list<GenericMidiControlProtocol::MapInfo> GenericMidiControlProtocol::map_info;
+
+void
+GenericMidiControlProtocol::init ()
+{
+	reload_maps ();
+}
+
+GenericMidiControlProtocol::GenericMidiControlProtocol (Session& s, CPDeviceIdentifier const & cpdi)
+	: ControlProtocol (s, cpdi)
+	, AbstractUI<GenericMIDIRequest> (cpdi.manufacturer + '/' + cpdi.device_name)
 	, connection_state (ConnectionState (0))
 	, _motorised (false)
 	, _threshold (10)
@@ -86,9 +96,11 @@ GenericMidiControlProtocol::GenericMidiControlProtocol (Session& s)
 {
 	std::shared_ptr<ARDOUR::Port> inp;
 	std::shared_ptr<ARDOUR::Port> outp;
+	std::string input_port_name (string_compose (_("%1 Control In"), cpdi.device_name));
+	std::string output_port_name (string_compose (_("%1 Control Out"), cpdi.device_name));
 
-	inp  = AudioEngine::instance()->register_input_port (DataType::MIDI, _("MIDI Control In"), true);
-	outp = AudioEngine::instance()->register_output_port (DataType::MIDI, _("MIDI Control Out"), true);
+	inp  = AudioEngine::instance()->register_input_port (DataType::MIDI, input_port_name, true);
+	outp = AudioEngine::instance()->register_output_port (DataType::MIDI, output_port_name, true);
 
 	if (inp == 0 || outp == 0) {
 		throw failed_constructor();
@@ -97,8 +109,8 @@ GenericMidiControlProtocol::GenericMidiControlProtocol (Session& s)
 	_input_port = std::dynamic_pointer_cast<AsyncMIDIPort>(inp);
 	_output_port = std::dynamic_pointer_cast<AsyncMIDIPort>(outp);
 
-	_input_bundle.reset (new ARDOUR::Bundle (_("Generic MIDI Control In"), true));
-	_output_bundle.reset (new ARDOUR::Bundle (_("Generic MIDI Control Out"), false));
+	_input_bundle.reset (new ARDOUR::Bundle (input_port_name, true));
+	_output_bundle.reset (new ARDOUR::Bundle (output_port_name, false));
 
 	_input_bundle->add_channel (
 		"",
@@ -144,8 +156,6 @@ GenericMidiControlProtocol::GenericMidiControlProtocol (Session& s)
 	ARDOUR::AudioEngine::instance()->PortConnectedOrDisconnected.connect (_port_connection, MISSING_INVALIDATOR,
 	                                                                      std::bind (&GenericMidiControlProtocol::connection_handler, this, _1, _2, _3, _4, _5),
 	                                                                      this);
-
-	reload_maps ();
 }
 
 GenericMidiControlProtocol::~GenericMidiControlProtocol ()
@@ -154,7 +164,7 @@ GenericMidiControlProtocol::~GenericMidiControlProtocol ()
 
 	if (_input_port) {
 		DEBUG_TRACE (DEBUG::GenericMidi, string_compose ("unregistering input port %1\n", std::shared_ptr<ARDOUR::Port>(_input_port)->name()));
-		Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+		PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 		AudioEngine::instance()->unregister_port (_input_port);
 		_input_port.reset ();
 	}
@@ -162,7 +172,7 @@ GenericMidiControlProtocol::~GenericMidiControlProtocol ()
 	if (_output_port) {
 		_output_port->drain (10000,  250000); /* check every 10 msecs, wait up to 1/4 second for the port to drain */
 		DEBUG_TRACE (DEBUG::GenericMidi, string_compose ("unregistering output port %1\n", std::shared_ptr<ARDOUR::Port>(_output_port)->name()));
-		Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+		PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 		AudioEngine::instance()->unregister_port (_output_port);
 		_output_port.reset ();
 	}
@@ -214,15 +224,29 @@ GenericMidiControlProtocol::reload_maps ()
 		}
 
 		MapInfo mi;
+		XMLNode* root = tree.root ();
 
-		std::string str;
-		if (!tree.root()->get_property ("name", str)) {
+		if (!root->get_property ("manufacturer", mi.manufacturer)) {
+			error << string_compose ("MIDI binding map at %1 does not contain manufacturer name", fullpath) << endmsg;
+			continue;
+		}
+		if (!root->get_property ("name", mi.name)) {
+			error << string_compose ("MIDI binding map at %1 does not contain device name", fullpath) << endmsg;
 			continue;
 		}
 
-		mi.name = str;
-		mi.path = fullpath;
+		const XMLNodeList& children (root->children());
 
+		for (auto const & child : children) {
+
+			if (child->name() == "DeviceInfo") {
+				child->get_property ("DeviceReceivingPortRegex", mi.receiving_port_regex);
+				child->get_property ("DeviceSendingPortRegex", mi.sending_port_regex);
+				break;
+			}
+		}
+
+		mi.path = fullpath;
 		map_info.push_back (mi);
 	}
 }
@@ -231,8 +255,8 @@ void
 GenericMidiControlProtocol::drop_all ()
 {
 	DEBUG_TRACE (DEBUG::GenericMidi, "Drop all bindings\n");
-	Glib::Threads::Mutex::Lock lm (pending_lock);
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm (pending_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 
 	for (MIDIControllables::iterator i = controllables.begin(); i != controllables.end(); ++i) {
 		delete *i;
@@ -263,7 +287,7 @@ void
 GenericMidiControlProtocol::drop_bindings ()
 {
 	DEBUG_TRACE (DEBUG::GenericMidi, "Drop bindings, leave learned\n");
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 
 	for (MIDIControllables::iterator i = controllables.begin(); i != controllables.end(); ) {
 		if (!(*i)->learned()) {
@@ -315,6 +339,43 @@ GenericMidiControlProtocol::thread_init ()
 	set_thread_priority ();
 }
 
+void
+GenericMidiControlProtocol::maybe_auto_connect ()
+{
+	std::vector<std::string> midi_inputs;
+	std::vector<std::string> midi_outputs;
+
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsOutput), midi_inputs);
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsInput), midi_outputs);
+
+	if (midi_inputs.empty() || midi_outputs.empty()) {
+		return;
+	}
+
+	if (_device_receiving_port_regex.empty() && _device_sending_port_regex.empty()) {
+		return;
+	}
+
+	if (!_device_sending_port_regex.empty()) {
+		std::regex srx (_device_sending_port_regex);
+		for (auto const & input : midi_inputs) {
+			if (std::regex_search (input, srx)) {
+				_input_port->connect (input);
+				break;
+			}
+		}
+	}
+	if (!_device_receiving_port_regex.empty()) {
+		std::regex rrx (_device_receiving_port_regex);
+		for (auto const & output : midi_outputs) {
+			if (std::regex_search (output, rrx)) {
+				_output_port->connect (output);
+				break;
+			}
+		}
+	}
+}
+
 int
 GenericMidiControlProtocol::set_active (bool yn)
 {
@@ -326,12 +387,21 @@ GenericMidiControlProtocol::set_active (bool yn)
 
 	if (yn) {
 		BaseUI::run ();
+
+		for (list<GenericMidiControlProtocol::MapInfo>::iterator x = map_info.begin(); x != map_info.end(); ++x) {
+			if (cpdi.device_name == x->name) {
+				load_bindings (x->path);
+				maybe_auto_connect ();
+				break;
+			}
+		}
 	} else {
 		tear_down_gui ();
 		BaseUI::quit ();
 	}
 
 	ControlProtocol::set_active (yn);
+
 
 	DEBUG_TRACE (DEBUG::GenericMidi, string_compose("GenericMIDI::set_active done with yn: '%1'\n", yn));
 
@@ -383,7 +453,7 @@ GenericMidiControlProtocol::_send_feedback ()
 	   first on to ALSA.
 	*/
 
-	Glib::Threads::Mutex::Lock lm (controllables_lock, Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock lm (controllables_lock, PBD::Mutex::TryLock);
 	if (!lm.locked ()) {
 		return;
 	}
@@ -404,7 +474,7 @@ GenericMidiControlProtocol::start_learning (std::weak_ptr <Controllable> wc)
 		return false;
 	}
 
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 	DEBUG_TRACE (DEBUG::GenericMidi, string_compose ("Learn binding: Controlable number: %1\n", c));
 
 	/* drop any existing mappings for the same controllable for which
@@ -427,7 +497,7 @@ GenericMidiControlProtocol::start_learning (std::weak_ptr <Controllable> wc)
 	 */
 
 	{
-		Glib::Threads::Mutex::Lock lm (pending_lock);
+		PBD::Mutex::Lock lm (pending_lock);
 
 		for (MIDIPendingControllables::iterator i = pending_controllables.begin(); i != pending_controllables.end(); ) {
 			if (((*i)->mc)->get_controllable() == c) {
@@ -461,7 +531,7 @@ GenericMidiControlProtocol::start_learning (std::weak_ptr <Controllable> wc)
 	/* stuff the new controllable into pending */
 
 	{
-		Glib::Threads::Mutex::Lock lm (pending_lock);
+		PBD::Mutex::Lock lm (pending_lock);
 
 		MIDIPendingControllable* element = new MIDIPendingControllable (mc, own_mc);
 		c->LearningFinished.connect_same_thread (element->connection, std::bind (&GenericMidiControlProtocol::learning_stopped, this, mc));
@@ -475,8 +545,8 @@ GenericMidiControlProtocol::start_learning (std::weak_ptr <Controllable> wc)
 void
 GenericMidiControlProtocol::learning_stopped (MIDIControllable* mc)
 {
-	Glib::Threads::Mutex::Lock lm (pending_lock);
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm (pending_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 
 	for (MIDIPendingControllables::iterator i = pending_controllables.begin(); i != pending_controllables.end(); ) {
 		if ( (*i)->mc == mc) {
@@ -503,8 +573,8 @@ GenericMidiControlProtocol::stop_learning (std::weak_ptr<PBD::Controllable> wc)
 		return;
 	}
 
-	Glib::Threads::Mutex::Lock lm (pending_lock);
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm (pending_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 	MIDIControllable* dptr = 0;
 
 	/* learning timed out, and we've been told to consider this attempt to learn to be cancelled. find the
@@ -529,7 +599,7 @@ GenericMidiControlProtocol::stop_learning (std::weak_ptr<PBD::Controllable> wc)
 void
 GenericMidiControlProtocol::check_used_event (int pos, int control_number)
 {
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 
 	MIDI::channel_t channel = (pos & 0xf);
 	MIDI::byte value = control_number;
@@ -612,7 +682,7 @@ GenericMidiControlProtocol::get_state () const
 
 	node.add_child_nocopy (*children);
 
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 	for (auto const & c : controllables) {
 
 		/* we don't care about bindings that come from a bindings map, because
@@ -662,7 +732,7 @@ GenericMidiControlProtocol::set_state (const XMLNode& node, int version)
 	std::shared_ptr<Controllable> c;
 
 	{
-		Glib::Threads::Mutex::Lock lm (pending_lock);
+		PBD::Mutex::Lock lm (pending_lock);
 		for (MIDIPendingControllables::iterator i = pending_controllables.begin(); i != pending_controllables.end(); ++i) {
 			(*i)->connection.disconnect();
 			if ((*i)->own_mc) {
@@ -675,7 +745,7 @@ GenericMidiControlProtocol::set_state (const XMLNode& node, int version)
 
 	std::string str;
 	// midi map has to be loaded first so learned binding can go on top
-	if (node.get_property ("binding", str)) {
+	if (cpdi.device_name.empty() && node.get_property ("binding", str)) {
 		for (list<MapInfo>::iterator x = map_info.begin(); x != map_info.end(); ++x) {
 			if (str == (*x).name) {
 				load_bindings ((*x).path);
@@ -701,7 +771,7 @@ GenericMidiControlProtocol::set_state (const XMLNode& node, int version)
 	node.get_property ("session-state", load_dynamic_bindings);
 
 	if (load_dynamic_bindings) {
-		Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+		PBD::Mutex::Lock lm2 (controllables_lock);
 		XMLNode* controls_node = node.child (X_("Controls"));
 
 		if (controls_node) {
@@ -757,6 +827,69 @@ GenericMidiControlProtocol::get_feedback () const
 	return do_feedback;
 }
 
+std::vector<CPDeviceIdentifier>
+GenericMidiControlProtocol::enumerate ()
+{
+	std::vector<CPDeviceIdentifier>devices;
+
+	for (auto const& info : map_info) {
+		devices.push_back (CPDeviceIdentifier ("Generic MIDI", info.manufacturer, info.name));
+	}
+
+	return devices;
+}
+
+std::vector<CPDeviceIdentifier>
+GenericMidiControlProtocol::detected ()
+{
+	std::vector<CPDeviceIdentifier> devices;;
+	std::vector<std::string> midi_inputs;
+	std::vector<std::string> midi_outputs;
+
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsOutput), midi_inputs);
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsInput), midi_outputs);
+
+	if (midi_inputs.empty() || midi_outputs.empty()) {
+		return devices;
+	}
+
+	for (auto const & mi : map_info)  {
+
+		bool have_sending = false;
+		bool have_receiving = false;
+
+		std::string receiving_port (mi.receiving_port_regex);
+		std::string sending_port (mi.sending_port_regex);
+
+		if (!sending_port.empty()) {
+			std::regex rx (sending_port);
+			for (auto const & input : midi_inputs) {
+				if (std::regex_search (input, rx)) {
+					have_sending = true;
+					break;
+				}
+			}
+		}
+
+		if (!receiving_port.empty()) {
+			std::regex rx (receiving_port);
+			for (auto const & output : midi_outputs) {
+				if (std::regex_search (output, rx)) {
+					have_receiving = true;
+					break;
+				}
+			}
+		}
+
+		if (have_receiving || have_sending) {
+			devices.push_back ({"Generic MIDI", mi.manufacturer, mi.name});
+		}
+	}
+
+	return devices;
+}
+
+
 int
 GenericMidiControlProtocol::load_bindings (const string& xmlpath)
 {
@@ -782,37 +915,43 @@ GenericMidiControlProtocol::load_bindings (const string& xmlpath)
 	}
 
 	const XMLNodeList& children (root->children());
-	XMLNodeConstIterator citer;
 
 	MIDIControllable* mc;
 
 	drop_all ();
 
 	DEBUG_TRACE (DEBUG::GenericMidi, "Loading bindings\n");
-	for (citer = children.begin(); citer != children.end(); ++citer) {
+	for (auto const & child : children) {
 
-		if ((*citer)->name() == "DeviceInfo") {
+		if (child->name() == "DeviceInfo") {
 
-			if ((*citer)->get_property ("bank-size", _bank_size)) {
+			if (child->get_property ("bank-size", _bank_size)) {
 				_current_bank = 0;
 			}
 
-			if (!(*citer)->get_property ("motorized", _motorised)) {
+			if (!child->get_property ("motorized", _motorised)) {
 				_motorised = false;
 			}
 
-			if (!(*citer)->get_property ("threshold", _threshold)) {
+			if (!child->get_property ("threshold", _threshold)) {
 				_threshold = 10;
 			}
+
+			if (!child->get_property ("DeviceReceivingPortRegex", _device_receiving_port_regex)) {
+				_device_receiving_port_regex = std::string();
+			}
+			if (!child->get_property ("DeviceSendingPortRegex", _device_sending_port_regex)) {
+				_device_sending_port_regex = std::string ();
+			}
+
 		}
 
-		if ((*citer)->name() == "Binding") {
-			const XMLNode* child = *citer;
+		if (child->name() == "Binding") {
 
 			if (child->property ("uri")) {
 				/* controllable */
 
-				Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+				PBD::Mutex::Lock lm2 (controllables_lock);
 				if ((mc = create_binding (*child)) != 0) {
 					controllables.push_back (mc);
 				}
@@ -956,7 +1095,7 @@ GenericMidiControlProtocol::create_binding (const XMLNode& node)
 void
 GenericMidiControlProtocol::reset_controllables ()
 {
-	Glib::Threads::Mutex::Lock lm2 (controllables_lock);
+	PBD::Mutex::Lock lm2 (controllables_lock);
 
 	for (MIDIControllables::iterator iter = controllables.begin(); iter != controllables.end(); ) {
 		MIDIControllable* existingBinding = (*iter);
@@ -1366,6 +1505,55 @@ GenericMidiControlProtocol::lookup_controllable (const string & str, MIDIControl
 			}
 		}
 	}
+	else if (path[1] == X_("deesser") && path.size() == 3) {
+		if (path[2] == X_("enable")) {
+			c = s->mapped_control (DeEss_Enable);
+		}
+		else if (path[2] == X_("hishelf")) {
+			c = s->mapped_control (DeEss_HiShelf);
+		}
+		else if (path[2] == X_("threshold")) {
+			c = s->mapped_control (DeEss_Threshold);
+		}
+		else if (path[2] == X_("attack")) {
+			c = s->mapped_control (DeEss_Attack);
+		}
+		else if (path[2] == X_("ess_depth")) {
+			c = s->mapped_control (DeEss_EssDepth);
+		}
+		else if (path[2] == X_("ess_freq")) {
+			c = s->mapped_control (DeEss_EssFreq);
+		}
+		else if (path[2] == X_("ess_solo")) {
+			c = s->mapped_control (DeEss_EssSolo);
+		}
+		else if (path[2] == X_("hi_depth")) {
+			c = s->mapped_control (DeEss_HiDepth);
+		}
+		else if (path[2] == X_("hi_freq")) {
+			c = s->mapped_control (DeEss_HiFreq);
+		}
+		else if (path[2] == X_("hi_solo")) {
+			c = s->mapped_control (DeEss_HiSolo);
+		}
+	}
+	else if (path[1] == X_("denoiser") && path.size() == 3) {
+		if (path[2] == X_("enable")) {
+			c = s->mapped_control (Denoise_Enable);
+		}
+		else if (path[2] == X_("threshold")) {
+			c = s->mapped_control (Denoise_Threshold);
+		}
+		else if (path[2] == X_("depth_low")) {
+			c = s->mapped_control (Denoise_DepthLow);
+		}
+		else if (path[2] == X_("depth_high")) {
+			c = s->mapped_control (Denoise_DepthHigh);
+		}
+		else if (path[2] == X_("makeup_gain")) {
+			c = s->mapped_control (Denoise_Makeup);
+		}
+	}
 	else if (path[1] == X_("tape"))
 	{
 		if (path.size() == 3)
@@ -1699,7 +1887,7 @@ GenericMidiControlProtocol::start_midi_handling ()
 	 * method, which will read the data, and invoke the parser.
 	 */
 
-	_input_port->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (this, &GenericMidiControlProtocol::midi_input_handler), std::weak_ptr<AsyncMIDIPort> (_input_port)));
+	_input_port->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (*this, &GenericMidiControlProtocol::midi_input_handler), std::weak_ptr<AsyncMIDIPort> (_input_port)));
 	_input_port->xthread().attach (main_loop()->get_context());
 }
 
@@ -1766,4 +1954,3 @@ GenericMidiControlProtocol::remove_rid_from_selection (int rid)
 	int id = rid + (_current_bank * _bank_size);
 	ControlProtocol::remove_rid_from_selection (id);
 }
-

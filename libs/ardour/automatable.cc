@@ -76,7 +76,7 @@ Automatable::Automatable (const Automatable& other)
 	, _a_session (other._a_session)
 	, _automated_controls (new AutomationControlList)
 {
-	Glib::Threads::Mutex::Lock lm (other._control_lock);
+	PBD::Mutex::Lock lm (other._control_lock);
 
 	for (Controls::const_iterator i = other._controls.begin(); i != other._controls.end(); ++i) {
 		std::shared_ptr<Evoral::Control> ac (control_factory (i->first));
@@ -93,7 +93,7 @@ Automatable::~Automatable ()
 	}
 	_automated_controls.flush ();
 
-	Glib::Threads::Mutex::Lock lm (_control_lock);
+	PBD::Mutex::Lock lm (_control_lock);
 	for (Controls::const_iterator li = _controls.begin(); li != _controls.end(); ++li) {
 		std::dynamic_pointer_cast<AutomationControl>(li->second)->drop_references ();
 	}
@@ -133,7 +133,7 @@ Automatable::load_automation (const string& path)
 		return 1;
 	}
 
-	Glib::Threads::Mutex::Lock lm (control_lock());
+	PBD::Mutex::Lock lm (control_lock());
 	set<Evoral::Parameter> tosave;
 	controls().clear ();
 
@@ -188,7 +188,19 @@ Automatable::add_control(std::shared_ptr<Evoral::Control> ac)
 }
 
 string
+Automatable::get_parameter_name (Evoral::Parameter param) const
+{
+	return get_parameter_string (param, true);
+}
+
+string
 Automatable::describe_parameter (Evoral::Parameter param)
+{
+	return get_parameter_string (param, false);
+}
+
+string
+Automatable::get_parameter_string (Evoral::Parameter param, bool just_name) const
 {
 	/* derived classes like PluginInsert should override this */
 
@@ -201,7 +213,7 @@ Automatable::describe_parameter (Evoral::Parameter param)
 	} else if (param.type() == InsertReturnLevel) {
 		return _("Return");
 	} else if (param.type() == TrimAutomation) {
-		return _("Trim");
+		return S_("Gain|Trim");
 	} else if (param.type() == MainOutVolume) {
 		return _("Master Volume");
 	} else if (param.type() == MuteAutomation) {
@@ -235,15 +247,31 @@ Automatable::describe_parameter (Evoral::Parameter param)
 	} else if (param.type() == MidiVelocityAutomation) {
 		return _("Velocity");
 	} else if (param.type() == MidiCCAutomation) {
-		return string_compose ("[%1] %2:%3", int (param.channel ()) + 1, param.id (), _("Controller"));
+		if (!just_name) {
+			return string_compose ("[%1] %2:%3", int (param.channel ()) + 1, param.id (), _("Controller"));
+		} else {
+			return string_compose ("CC %1", param.id());
+		}
 	} else if (param.type() == MidiPgmChangeAutomation) {
 		return string_compose("Program [%1]", int(param.channel()) + 1);
 	} else if (param.type() == MidiPitchBenderAutomation) {
-		return string_compose("Bender [%1]", int(param.channel()) + 1);
+		if (!just_name) {
+			return string_compose("Bender [%1]", int(param.channel()) + 1);
+		} else {
+			return X_("Bender");
+		}
 	} else if (param.type() == MidiChannelPressureAutomation) {
-		return string_compose("Pressure [%1]", int(param.channel()) + 1);
+		if (!just_name) {
+			return string_compose("Pressure [%1]", int(param.channel()) + 1);
+		} else {
+			return X_("Pressure");
+		}
 	} else if (param.type() == MidiNotePressureAutomation) {
-		return string_compose("PolyPressure [%1]", int(param.channel()) + 1);
+		if (!just_name) {
+			return string_compose("PolyPressure [%1]", int(param.channel()) + 1);
+		} else {
+			return X_("PolyPressure");
+		}
 	} else if (param.type() == PluginPropertyAutomation) {
 		return string_compose("Property %1", URIMap::instance().id_to_uri(param.id()));
 	} else {
@@ -270,7 +298,7 @@ Automatable::all_automatable_params () const
 int
 Automatable::set_automation_xml_state (const XMLNode& node, Evoral::Parameter legacy_param)
 {
-	Glib::Threads::Mutex::Lock lm (control_lock());
+	PBD::Mutex::Lock lm (control_lock());
 
 	/* Don't clear controls, since some may be special derived Controllable classes */
 
@@ -339,7 +367,7 @@ Automatable::set_automation_xml_state (const XMLNode& node, Evoral::Parameter le
 XMLNode&
 Automatable::get_automation_xml_state () const
 {
-	Glib::Threads::Mutex::Lock lm (control_lock());
+	PBD::Mutex::Lock lm (control_lock());
 	XMLNode* node = new XMLNode (Automatable::xml_node_name);
 
 	if (controls().empty()) {
@@ -363,7 +391,7 @@ Automatable::get_automation_xml_state () const
 void
 Automatable::set_parameter_automation_state (Evoral::Parameter param, AutoState s)
 {
-	Glib::Threads::Mutex::Lock lm (control_lock());
+	PBD::Mutex::Lock lm (control_lock());
 
 	std::shared_ptr<AutomationControl> c = automation_control (param, true);
 
@@ -404,7 +432,7 @@ Automatable::protect_automation ()
 			l->set_automation_state (Off);
 			break;
 		case Latch:
-			/* fallthrough */
+			[[fallthrough]];
 		case Touch:
 			l->set_automation_state (Play);
 			break;

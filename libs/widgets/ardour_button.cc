@@ -29,6 +29,10 @@
 #include "pbd/error.h"
 #include "pbd/unwind.h"
 
+#if defined COMPILER_MSVC && defined WAF_BUILD
+#define NOMINMAX
+#endif
+
 #include "gtkmm2ext/colors.h"
 #include "gtkmm2ext/gui_thread.h"
 #include "gtkmm2ext/rgb_macros.h"
@@ -83,6 +87,7 @@ ArdourButton::ArdourButton (Element e, bool toggle)
 	, _diameter (0)
 	, _corner_radius (3.5)
 	, _corner_mask (0xf)
+	, _border_mask (0x0)
 	, _angle(0)
 	, _xalign(.5)
 	, _yalign(.5)
@@ -133,6 +138,7 @@ ArdourButton::ArdourButton (const std::string& str, Element e, bool toggle)
 	, _diameter (0)
 	, _corner_radius (3.5)
 	, _corner_mask (0xf)
+	, _border_mask (0x0)
 	, _angle(0)
 	, _xalign(.5)
 	, _yalign(.5)
@@ -208,6 +214,16 @@ ArdourButton::set_text_internal () {
 		_layout->set_markup (_text);
 	} else {
 		_layout->set_text (_text);
+	}
+	/* automatic, or use a special _tweak?
+	 *
+	 * Let's do this automatically for now,
+	 * since it's simpler.
+	 */
+	if (_text.find ("\n") != string::npos) {
+		_layout->set_alignment (Pango::ALIGN_CENTER);
+	} else {
+		_layout->set_alignment (Pango::ALIGN_LEFT);
 	}
 }
 
@@ -305,8 +321,8 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 	if (corner_radius < 0) {
 		/* L/R half circle */
 		corner_radius = get_height() / 2. - 2 * scale;
-	} else {
-		std::max(2.f, corner_radius * scale);
+	} else if (corner_radius > 0) {
+		corner_radius = std::max(2.f, corner_radius * scale);
 	}
 	corner_radius = boxy ? 0 : corner_radius;
 
@@ -368,16 +384,42 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 		rounded_function = Gtkmm2ext::rectangle;
 	}
 
+	int padding_top = 0;
+	int padding_bottom = 0;
+	int padding_left = 0;
+	int padding_right = 0;
+
 	// draw edge (filling a rect underneath, rather than stroking a border on top, allows the corners to be lighter-weight.
 	if ((_elements & (Body|Edge)) == (Body|Edge)) {
+
 		rounded_function (cr, 0, 0, get_width(), get_height(), corner_radius + 1.5*scale);
 		Gtkmm2ext::set_source_rgba (cr, outline_color);
 		cairo_fill(cr);
+
+		padding_top = 1 * std::max (1.f, scale);
+		padding_bottom = 1 * std::max (1.f, scale);
+		padding_left = 1 * std::max (1.f, scale);
+		padding_right = 1 * std::max (1.f, scale);
+
+		if (_border_mask != HIDE_NONE) {
+			if (_border_mask & HIDE_TOP) {
+				padding_top = 0;
+			}
+			if (_border_mask & HIDE_BOTTOM) {
+				padding_bottom = 0;
+			}
+			if (_border_mask & HIDE_LEFT) {
+				padding_left = 0;
+			}
+			if (_border_mask & HIDE_RIGHT) {
+				padding_right = 0;
+			}
+		}
 	}
 
 	// background fill
 	if ((_elements & Body)==Body) {
-		rounded_function (cr, 1*scale, 1*scale, get_width() - 2*scale, get_height() - 2*scale, corner_radius);
+		rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 		if (active_state() == Gtkmm2ext::ImplicitActive && !((_elements & Indicator)==Indicator)) {
 			Gtkmm2ext::set_source_rgba (cr, fill_inactive_color);
 			cairo_fill (cr);
@@ -396,7 +438,7 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 	if ((_elements & Body)==Body) {
 		if (active_state() == Gtkmm2ext::ImplicitActive && !((_elements & Indicator)==Indicator)) {
 			cairo_set_line_width (cr, 2.0*scale);
-			rounded_function (cr, 2*scale, 2*scale, get_width() - 4*scale, get_height() - 4*scale, corner_radius-0.5*scale);
+			rounded_function (cr, padding_left*2, padding_top*2, get_width() - (padding_left + padding_right)*2, get_height() - (padding_top + padding_bottom)*2, corner_radius-0.5*scale);
 			Gtkmm2ext::set_source_rgba (cr, fill_active_color);
 			cairo_stroke (cr);
 		}
@@ -408,13 +450,19 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 		if (use_concave && active_state() == Gtkmm2ext::ExplicitActive && (!((_elements & Indicator)==Indicator) || use_custom_led_color)) {
 			// concave
 			cairo_set_source (cr, concave_pattern);
-			Gtkmm2ext::rounded_rectangle (cr, 1, 1, get_width() - 2, get_height() - 2, corner_radius);
+			rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 			cairo_fill (cr);
 		} else {
 			cairo_set_source (cr, convex_pattern);
-			Gtkmm2ext::rounded_rectangle (cr, 1, 1, get_width() - 2*scale, get_height() - 2*scale, corner_radius);
+			rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 			cairo_fill (cr);
 		}
+	}
+
+	if (padding_left != padding_right || padding_top != padding_bottom) {
+		/* Adjust content centering when some borders are hidden */
+		cairo_save (cr);
+		cairo_translate (cr, (double)(padding_left - padding_right) / 2.,  (double)(padding_top - padding_bottom) / 2.);
 	}
 
 	const int text_margin = char_pixel_width();
@@ -657,9 +705,13 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 		cairo_restore (cr);
 	}
 
+	if (padding_left != padding_right || padding_top != padding_bottom) {
+		cairo_restore (cr);
+	}
+
 	// a transparent overlay to indicate insensitivity
 	if ((visual_state() & Gtkmm2ext::Insensitive)) {
-		rounded_function (cr, 1, 1, get_width() - 2, get_height() - 2*scale, corner_radius);
+		rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 		Gtkmm2ext::set_source_rgb_a (cr, fill_inactive_color, 0.6);
 		cairo_fill (cr);
 	}
@@ -667,7 +719,7 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 	// if requested, show hovering
 	if (UIConfigurationBase::instance().get_widget_prelight() && !((visual_state() & Gtkmm2ext::Insensitive))) {
 		if (_hovering) {
-			rounded_function (cr, 1, 1, get_width() - 2*scale, get_height() - 2*scale, corner_radius);
+			rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 			cairo_set_source_rgba (cr, 0.905, 0.917, 0.925, 0.2);
 			cairo_fill (cr);
 		}
@@ -675,7 +727,7 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 
 	//user is currently pressing the button. dark outline helps to indicate this
 	if (_grabbed && !(_elements & (Inactive|Menu))) {
-		rounded_function (cr, 1, 1, get_width() - 2*scale, get_height() - 2*scale, corner_radius);
+		rounded_function (cr, padding_left, padding_top, get_width() - (padding_left + padding_right), get_height() - (padding_top + padding_bottom), corner_radius);
 		cairo_set_line_width(cr, 2*scale);
 		cairo_set_source_rgba (cr, 0.1, 0.1, 0.1, .5);
 		cairo_stroke (cr);
@@ -685,7 +737,7 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 	if (visual_state() & Gtkmm2ext::Selected) {
 		cairo_set_line_width(cr, 1*scale);
 		cairo_set_source_rgba (cr, 1, 0, 0, 0.8);
-		rounded_function (cr, 0.5, 0.5, get_width() - 1*scale, get_height() - 1*scale, corner_radius);
+		rounded_function (cr, padding_left - 0.5, padding_top - 0.5, get_width() - (padding_left + padding_right) + 1, get_height() - (padding_top + padding_bottom) + 1, corner_radius);
 		cairo_stroke (cr);
 	}
 
@@ -695,7 +747,7 @@ ArdourButton::render (Cairo::RefPtr<Cairo::Context> const& ctx, cairo_rectangle_
 	//   (the editor is always the first receiver for KeyDown).
 	//   It's needed for eg. the engine-dialog at startup or after closing a session.
 	if (_focused) {
-		rounded_function (cr, 1.5, 1.5, get_width() - 3*scale, get_height() - 3*scale, corner_radius);
+		rounded_function (cr, padding_left + 0.5, padding_top + 0.5, get_width() - (padding_left + padding_right) - 1, get_height() - (padding_top + padding_bottom) - 1, corner_radius);
 		cairo_set_source_rgba (cr, 0.905, 0.917, 0.925, 0.8);
 		double dashes = 1;
 		cairo_set_dash (cr, &dashes, 1, 0);
@@ -916,6 +968,35 @@ ArdourButton::set_colors ()
 	led_inactive_color = inactive.color ();
 }
 
+
+/**
+ * This computes a contrasting text color aginst a background color.
+ * A theme-defined modifier allows setting the minimum contrast delta that should
+ * trigger a color inversion.
+ */
+uint32_t
+ArdourButton::get_contrasting_color (const uint32_t background_color)
+{
+
+	if (!(_elements & Body)) {
+		/* Buttons without a background don't need to invert their text color */
+		return UIConfigurationBase::instance().color ("gtk_foreground");
+	}
+
+	double normal_contrast = abs(Gtkmm2ext::color_to_luminance(UIConfigurationBase::instance().color ("gtk_foreground")) - Gtkmm2ext::color_to_luminance(background_color));
+	double invert_contrast = abs(Gtkmm2ext::color_to_luminance(UIConfigurationBase::instance().color ("gtk_background")) - Gtkmm2ext::color_to_luminance(background_color));
+
+	/* Adjust the contrast gain needed to invert the text color
+	 * Vector icons suffer less from legitibility issues
+	 */
+	double constrast_threshold = _elements & VectorIcon ? 0.35 : 0.0;
+
+	return normal_contrast + constrast_threshold > invert_contrast ?
+		UIConfigurationBase::instance().color ("gtk_foreground"):
+		UIConfigurationBase::instance().color ("gtk_background");
+}
+
+
 /**
  * This sets the colors used for rendering based on two fixed values, rather
  * than basing them on the button name, and thus information in the GUI config
@@ -933,20 +1014,7 @@ void ArdourButton::set_active_color (const uint32_t color)
 
 	fill_active_color = color;
 
-	unsigned char r, g, b, a;
-	UINT_TO_RGBA(color, &r, &g, &b, &a);
-
-	double white_contrast = (max (double(r), 255.) - min (double(r), 255.)) +
-		(max (double(g), 255.) - min (double(g), 255.)) +
-		(max (double(b), 255.) - min (double(b), 255.));
-
-	double black_contrast = (max (double(r), 0.) - min (double(r), 0.)) +
-		(max (double(g), 0.) - min (double(g), 0.)) +
-		(max (double(b), 0.) - min (double(b), 0.));
-
-	text_active_color = (white_contrast > black_contrast) ?
-		UIConfigurationBase::instance().color ("gtk_foreground") : /* nomimally white */
-		UIConfigurationBase::instance().color ("gtk_background");  /* nomimally black */
+	text_active_color = get_contrasting_color(color);
 
 	/* XXX what about led colors ? */
 	CairoWidget::set_dirty ();
@@ -958,20 +1026,7 @@ void ArdourButton::set_inactive_color (const uint32_t color)
 
 	fill_inactive_color = color;
 
-	unsigned char r, g, b, a;
-	UINT_TO_RGBA(color, &r, &g, &b, &a);
-
-	double white_contrast = (max (double(r), 255.) - min (double(r), 255.)) +
-		(max (double(g), 255.) - min (double(g), 255.)) +
-		(max (double(b), 255.) - min (double(b), 255.));
-
-	double black_contrast = (max (double(r), 0.) - min (double(r), 0.)) +
-		(max (double(g), 0.) - min (double(g), 0.)) +
-		(max (double(b), 0.) - min (double(b), 0.));
-
-	text_inactive_color = (white_contrast > black_contrast) ?
-		UIConfigurationBase::instance().color ("gtk_foreground") : /* nominally white */
-		UIConfigurationBase::instance().color ("gtk_background");  /* nominally black */
+	text_inactive_color = get_contrasting_color(color);
 
 	/* XXX what about led colors ? */
 	CairoWidget::set_dirty ();
@@ -1032,6 +1087,13 @@ void
 ArdourButton::set_corner_mask (int cm)
 {
 	_corner_mask = cm;
+	CairoWidget::set_dirty ();
+}
+
+void
+ArdourButton::set_border_mask (int bm)
+{
+	_border_mask = bm;
 	CairoWidget::set_dirty ();
 }
 

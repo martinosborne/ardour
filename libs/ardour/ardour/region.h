@@ -33,12 +33,14 @@
 #include "temporal/tempo.h"
 
 #include "pbd/undo.h"
+#include "pbd/rwlock.h"
 #include "pbd/signals.h"
 #include "ardour/ardour.h"
 #include "ardour/data_type.h"
 #include "ardour/automatable.h"
 #include "ardour/movable.h"
 #include "ardour/readable.h"
+#include "ardour/scale_provider.h"
 #include "ardour/session_object.h"
 #include "ardour/trimmable.h"
 #include "ardour/types_convert.h"
@@ -82,6 +84,8 @@ namespace Properties {
 	LIBARDOUR_API extern PBD::PropertyDescriptor<bool>              region_fx_changed; // type doesn't matter here, used for signal only
 	LIBARDOUR_API extern PBD::PropertyDescriptor<bool>              region_tempo; // type doesn't matter here, used for signal only
 	LIBARDOUR_API extern PBD::PropertyDescriptor<bool>              region_meter; // type doesn't matter here, used for signal only
+
+	LIBARDOUR_API extern PBD::PropertyDescriptor<std::shared_ptr<AnalysisFeatureList> > user_transients;
 };
 
 class Playlist;
@@ -109,6 +113,7 @@ class LIBARDOUR_API Region
 	, public Trimmable
 	, public Movable
 	, public Temporal::TimeDomainSwapper
+	, public ScaleProvider
 {
 public:
 	typedef std::vector<std::shared_ptr<Source> > SourceList;
@@ -142,8 +147,8 @@ public:
 	timepos_t position ()  const { return _length.val().position(); }
 	timepos_t start ()     const { return _start.val(); }
 	timecnt_t length ()    const { return _length.val(); }
-	timepos_t end()        const;
-	timepos_t nt_last()    const { return end().decrement(); }
+	timepos_t end_position()        const;
+	timepos_t nt_last()    const { return end_position().decrement(); }
 
 	virtual timecnt_t tail () const { return timecnt_t (0); }
 
@@ -162,10 +167,11 @@ public:
 	timepos_t source_length (uint32_t n) const;
 	uint32_t   max_source_level () const;
 
-	/* these two are valid ONLY during a StateChanged signal handler */
+	/* these 3 are valid ONLY during a StateChanged signal handler */
 
 	timepos_t last_position () const { return _last_length.position(); }
 	timecnt_t last_length ()   const { return _last_length; }
+	timepos_t last_start ()    const { return _last_start; }
 
 	samplecnt_t ancestral_start_sample ()  const { return _ancestral_start.val().samples(); }
 	samplecnt_t ancestral_length_samples () const { return _ancestral_length.val().samples(); }
@@ -184,7 +190,7 @@ public:
 	struct RegionGroupRetainer {
 		RegionGroupRetainer ()
 		{
-			Glib::Threads::Mutex::Lock lm (_operation_rgroup_mutex);
+			PBD::Mutex::Lock lm (_operation_rgroup_mutex);
 			if (_retained_group_id == 0) {
 				_retained_take_cnt = 0;
 				++_next_group_id;
@@ -198,7 +204,7 @@ public:
 		~RegionGroupRetainer ()
 		{
 			if (_clear_on_destruction) {
-				Glib::Threads::Mutex::Lock lm (_operation_rgroup_mutex);
+				PBD::Mutex::Lock lm (_operation_rgroup_mutex);
 				_retained_group_id = 0;
 				_next_group_id += _retained_take_cnt;
 				_operation_rgroup_map.clear();
@@ -280,6 +286,7 @@ public:
 	bool sync_marked ()      const { return _sync_marked; }
 	bool external ()         const { return _external; }
 	bool import ()           const { return _import; }
+	bool transient ()        const;
 
 	Trimmable::CanTrim can_trim () const;
 
@@ -518,17 +525,17 @@ public:
 	virtual void reorder_plugins (RegionFxList const&);
 
 	bool has_region_fx () const {
-		Glib::Threads::RWLock::ReaderLock lm (_fx_lock);
+		PBD::RWLock::ReaderLock lm (_fx_lock);
 		return !_plugins.empty ();
 	}
 
 	size_t n_region_fx () const {
-		Glib::Threads::RWLock::ReaderLock lm (_fx_lock);
+		PBD::RWLock::ReaderLock lm (_fx_lock);
 		return _plugins.size ();
 	}
 
 	std::shared_ptr<RegionFxPlugin> nth_plugin (uint32_t n) const {
-		Glib::Threads::RWLock::ReaderLock lm (_fx_lock);
+		PBD::RWLock::ReaderLock lm (_fx_lock);
 		for (auto const& i : _plugins) {
 			if (0 == n--) {
 				return i;
@@ -538,7 +545,7 @@ public:
 	}
 
 	void foreach_plugin (std::function<void(std::weak_ptr<RegionFxPlugin>)> method) const {
-		Glib::Threads::RWLock::ReaderLock lm (_fx_lock);
+		PBD::RWLock::ReaderLock lm (_fx_lock);
 		for (auto const& i : _plugins) {
 			method (std::weak_ptr<RegionFxPlugin> (i));
 		}
@@ -576,6 +583,30 @@ protected:
 	}
 
 protected:
+	class UserTransientsProperty : public PBD::SharedStatefulProperty<AnalysisFeatureList> {
+	public:
+		UserTransientsProperty (PBD::PropertyDescriptor<std::shared_ptr<AnalysisFeatureList> > d, Ptr p)
+			: PBD::SharedStatefulProperty<AnalysisFeatureList> (d.property_id, p)
+		{}
+
+		UserTransientsProperty (PBD::PropertyDescriptor<std::shared_ptr<AnalysisFeatureList> > d, Ptr o, Ptr c)
+			: PBD::SharedStatefulProperty<AnalysisFeatureList> (d.property_id, o, c)
+		{}
+
+		PBD::PropertyBase* clone () const
+		{
+			return new UserTransientsProperty (
+					this->property_id(),
+					std::shared_ptr<AnalysisFeatureList> (new AnalysisFeatureList (*this->_old.get())),
+					std::shared_ptr<AnalysisFeatureList> (new AnalysisFeatureList (*this->_current.get()))
+    );
+		}
+
+	private:
+		UserTransientsProperty (UserTransientsProperty const &);
+		UserTransientsProperty& operator= (UserTransientsProperty const &);
+	};
+
 	virtual bool _add_plugin (std::shared_ptr<RegionFxPlugin>, std::shared_ptr<RegionFxPlugin>, bool) { return false; }
 	virtual void fx_latency_changed (bool no_emit);
 	virtual void fx_tail_changed (bool no_emit);
@@ -598,15 +629,14 @@ protected:
 
 	DataType _type;
 
-	mutable Glib::Threads::RWLock _fx_lock;
-	uint32_t                      _fx_latency;
-	uint32_t                      _fx_tail;
-	RegionFxList                  _plugins;
+	mutable PBD::RWLock _fx_lock;
+	uint32_t            _fx_latency;
+	uint32_t            _fx_tail;
+	RegionFxList        _plugins;
 
 	PBD::Property<bool>      _sync_marked;
 	PBD::Property<bool>      _left_of_split;
 	PBD::Property<bool>      _right_of_split;
-	PBD::Property<bool>      _valid_transients;
 	PBD::Property<timepos_t> _start;
 	PBD::Property<timecnt_t> _length;
 	/** Sync position relative to the start of our file */
@@ -621,9 +651,7 @@ protected:
 	void merge_features (AnalysisFeatureList&, const AnalysisFeatureList&, const sampleoffset_t) const;
 
 	AnalysisFeatureList     _onsets; // used by the Ferret (Aubio OnsetDetector)
-
-	// _transient_user_start is covered by  _valid_transients
-	AnalysisFeatureList     _user_transients; // user added
+	UserTransientsProperty  _user_transients;
 	samplepos_t             _transient_user_start; // region's _start relative to user_transients
 
 	// these are used by Playlist::find_next_transient() in absence of onsets
@@ -667,6 +695,7 @@ private:
 	PBD::Property<bool>        _contents; // type is irrelevant
 
 	timecnt_t             _last_length;
+	timepos_t             _last_start;
 	mutable RegionEditState _first_edit;
 	layer_t                 _layer;
 
@@ -684,11 +713,11 @@ private:
 	static uint64_t _retained_take_cnt;
 	static uint64_t _next_group_id;
 
-	static Glib::Threads::Mutex         _operation_rgroup_mutex;
+	static PBD::Mutex         _operation_rgroup_mutex;
 	static std::map<uint64_t, uint64_t> _operation_rgroup_map;
 
 	std::atomic<int>          _source_deleted;
-	Glib::Threads::Mutex      _source_list_lock;
+	PBD::Mutex      _source_list_lock;
 	PBD::ScopedConnectionList _source_deleted_connections;
 };
 

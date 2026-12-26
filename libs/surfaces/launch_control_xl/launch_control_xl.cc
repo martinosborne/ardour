@@ -70,8 +70,8 @@ using namespace ArdourSurface;
 /* init global object */
 LaunchControlXL* lcxl = 0;
 
-LaunchControlXL::LaunchControlXL (ARDOUR::Session& s)
-	: ControlProtocol (s, string (X_("Novation Launch Control XL")))
+LaunchControlXL::LaunchControlXL (ARDOUR::Session& s, CPDeviceIdentifier const & cpdi)
+	: ControlProtocol (s, cpdi)
 	, AbstractUI<LaunchControlRequest> (name())
 	, in_use (false)
 	, _track_mode(TrackMute)
@@ -222,7 +222,7 @@ LaunchControlXL::ports_acquire ()
 	AsyncMIDIPort* asp;
 
 	asp = static_cast<AsyncMIDIPort*> (_input_port);
-	asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (this, &LaunchControlXL::midi_input_handler), _input_port));
+	asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (*this, &LaunchControlXL::midi_input_handler), _input_port));
 	asp->xthread().attach (main_loop()->get_context());
 
 	return 0;
@@ -239,7 +239,7 @@ LaunchControlXL::ports_release ()
 	asp->drain (10000, 500000);
 
 	{
-		Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+		PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 		AudioEngine::instance()->unregister_port (_async_in);
 		AudioEngine::instance()->unregister_port (_async_out);
 	}

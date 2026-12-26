@@ -30,9 +30,7 @@
 #include <string>
 #include <vector>
 
-#include <sys/time.h>
 #include <pthread.h>
-
 
 #include <lo/lo.h>
 
@@ -78,7 +76,7 @@ struct OSCUIRequest : public BaseUI::BaseRequestObject {
 class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 {
   public:
-	OSC (ARDOUR::Session&, uint32_t port);
+	OSC (ARDOUR::Session&, ARDOUR::CPDeviceIdentifier const &, uint32_t port);
 	virtual ~OSC();
 
 	XMLNode& get_state () const;
@@ -94,7 +92,7 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 	bool get_active () const;
 
 	// generic osc send
-	Glib::Threads::Mutex _lo_lock;
+	PBD::Mutex _lo_lock;
 	int float_message (std::string, float value, lo_address addr);
 	int int_message (std::string, int value, lo_address addr);
 	int text_message (std::string path, std::string val, lo_address addr);
@@ -207,7 +205,7 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 		 */
 
 // storage for  each surface's settings
-	mutable Glib::Threads::Mutex surfaces_lock;
+	mutable PBD::Mutex surfaces_lock;
 	typedef std::vector<OSCSurface> Surface;
 	Surface _surface;
 
@@ -352,12 +350,17 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 	void transport_sample (lo_message msg);
 	void transport_speed (lo_message msg);
 	void record_enabled (lo_message msg);
+	void is_recording (lo_message msg);
 
 	void add_marker_name(const std::string &markername) {
 		add_marker(markername);
 	}
 
-	int goto_marker(const char* types, lo_arg **argv, int argc, lo_message msg);
+	void add_section_name(const std::string &markername) {
+		add_marker (markername, ARDOUR::Location::Flags(ARDOUR::Location::IsMark | ARDOUR::Location::IsSection));
+	}
+
+	int goto_marker(const char* types, lo_arg **argv, int argc, lo_message msg, ARDOUR::LocateTransportDisposition ltd);
 	int rename_marker_at_playhead(char *n, lo_message msg);
 	int rename_marker(char *on, char *nn, lo_message msg);
 
@@ -413,6 +416,7 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 	PATH_CALLBACK_MSG(transport_sample);
 	PATH_CALLBACK_MSG(transport_speed);
 	PATH_CALLBACK_MSG(record_enabled);
+	PATH_CALLBACK_MSG(is_recording);
 	PATH_CALLBACK_MSG(refresh_surface);
 	PATH_CALLBACK_MSG(bank_up);
 	PATH_CALLBACK_MSG(bank_down);
@@ -447,6 +451,8 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 	PATH_CALLBACK(toggle_punch_out);
 	PATH_CALLBACK(rec_enable_toggle);
 	PATH_CALLBACK(toggle_all_rec_enables);
+	PATH_CALLBACK(arm_tracks_toggle_punch);
+	PATH_CALLBACK(toggle_punch);
 	PATH_CALLBACK(all_tracks_rec_in);
 	PATH_CALLBACK(all_tracks_rec_out);
 	PATH_CALLBACK(cancel_all_solos);
@@ -506,6 +512,7 @@ class OSC : public ARDOUR::ControlProtocol, public AbstractUI<OSCUIRequest>
 
 	PATH_CALLBACK1(set_transport_speed,f,);
 	PATH_CALLBACK1(add_marker_name,s,&);
+	PATH_CALLBACK1(add_section_name,s,&);
 	PATH_CALLBACK1(access_action,s,&);
 
 	PATH_CALLBACK1(jump_by_bars,f,);

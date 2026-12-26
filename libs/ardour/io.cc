@@ -31,7 +31,6 @@
 #include <errno.h>
 
 #include <glibmm.h>
-#include <glibmm/threads.h>
 
 #include "pbd/xml++.h"
 #include "pbd/replace_all.h"
@@ -54,7 +53,7 @@
 
 #include "pbd/i18n.h"
 
-#define BLOCK_PROCESS_CALLBACK() Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock())
+#define BLOCK_PROCESS_CALLBACK() PBD::Mutex::Lock em (AudioEngine::instance()->process_lock())
 
 using namespace std;
 using namespace ARDOUR;
@@ -116,6 +115,26 @@ IO::ports () {
 std::shared_ptr<PortSet const>
 IO::ports () const {
 	return _ports.reader ();
+}
+
+void
+IO::set_scale_provider (ScaleProvider* sp)
+{
+	if (_direction != Input) {
+		return;
+	}
+
+	size_t n = 0;
+
+	do {
+		std::shared_ptr<MidiPort> mp = ports()->nth_midi_port (n);
+		if (!mp) {
+			break;
+		}
+		mp->set_scale_provider (sp);
+		++n;
+
+	}  while (true);
 }
 
 void
@@ -610,13 +629,18 @@ IO::set_state (const XMLNode& node, int version)
 		return set_port_state_2X (node, version, false);
 	}
 
-	XMLProperty const * prop;
+	set_port_state (node, version);
+	return 0;
+}
 
+void
+IO::set_port_state (const XMLNode& node, int version)
+{
 	for (XMLNodeConstIterator i = node.children().begin(); i != node.children().end(); ++i) {
 
 		if ((*i)->name() == "Port") {
 
-			prop = (*i)->property (X_("name"));
+			XMLProperty const * prop = (*i)->property (X_("name"));
 
 			if (!prop) {
 				continue;
@@ -636,9 +660,8 @@ IO::set_state (const XMLNode& node, int version)
 			}
 		}
 	}
-
-	return 0;
 }
+
 
 int
 IO::set_state_2X (const XMLNode& node, int version, bool in)
@@ -860,7 +883,7 @@ IO::create_ports (const XMLNode& node, int version)
 	get_port_counts (node, version, n, c);
 
 	{
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		BLOCK_PROCESS_CALLBACK ();
 
 		if (ensure_ports (n, !_session.inital_connect_or_deletion_in_progress ())) {
 			error << string_compose(_("%1: cannot create I/O ports"), _name) << endmsg;
@@ -913,8 +936,14 @@ IO::set_port_state_2X (const XMLNode& node, int /*version*/, bool in)
 					if (p != string::npos) {
 						ports[x].replace (p, 4, "/audio_out");
 					}
-					if (NULL != nth(i).get())
+					if (!nth(i).get()) {
+						continue;
+					}
+					if (_session.inital_connect_or_deletion_in_progress ()) {
+						nth(i)->initial_v2_connection (ports[x]);
+					} else{
 						nth(i)->connect (ports[x]);
+					}
 				}
 			}
 
@@ -945,9 +974,7 @@ IO::set_port_state_2X (const XMLNode& node, int /*version*/, bool in)
 
 			if ((n = parse_io_string (str.substr (start, end - start), ports)) < 0) {
 				error << string_compose(_("IO: bad output string in XML node \"%1\""), str) << endmsg;
-
 				return -1;
-
 			} else if (n > 0) {
 
 				for (int x = 0; x < n; ++x) {
@@ -956,8 +983,14 @@ IO::set_port_state_2X (const XMLNode& node, int /*version*/, bool in)
 					if (p != string::npos) {
 						ports[x].replace (p, 3, "/audio_in");
 					}
-					if (NULL != nth(i).get())
+					if (!nth(i).get()) {
+						continue;
+					}
+					if (_session.inital_connect_or_deletion_in_progress ()) {
+						nth(i)->initial_v2_connection (ports[x]);
+					}  else {
 						nth(i)->connect (ports[x]);
+					}
 				}
 			}
 
@@ -1021,7 +1054,7 @@ IO::set_ports (const string& str)
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		BLOCK_PROCESS_CALLBACK ();
 
 		// FIXME: audio-only
 		if (ensure_ports (ChanCount(DataType::AUDIO, nports), true)) {

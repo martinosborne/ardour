@@ -307,6 +307,9 @@ function factory() return function()
 						if rt:isnil() then rt = Session:route_by_name(name) end
 						if not(rt:isnil()) then group:add(rt) end
 					end
+					if group:size() > 0 then
+            Session:add_route_group(group)
+					end
 				end
 			end
 
@@ -378,8 +381,8 @@ function factory() return function()
 					if proc and not(proc:isnil()) then old_order:push_back(proc) end
 				end
 				rt:reorder_processors(old_order, nil)
-				if muted  then rt:mute_control():set_value(1, 1) else rt:mute_control():set_value(0, 1) end
-				if soloed then rt:solo_control():set_value(1, 1) else rt:solo_control():set_value(0, 1) end
+				if muted  then Session:set_control (rt:mute_control(), 1, 1) else Session:set_control (rt:mute_control(), 0, 1) end
+				if soloed then Session:set_control (rt:solo_control(), 1, 1) else Session:set_control (rt:solo_control(), 0, 1) end
 				rt:gain_control():set_value(gc, 1)
 				rt:trim_control():set_value(tc, 1)
 				if pc ~= false then rt:pan_azimuth_control():set_value(pc, 1) end
@@ -473,6 +476,7 @@ function factory() return function()
 
 				if not(group_ptr) then
 					new_group = Session:new_route_group(group_name)
+					Session:add_route_group(new_group)
 					dlg_title = string.format("Cannot Find: (Group) %s.", group_name, new_group:name())
 					action_title = "will create and use settings"
 				else

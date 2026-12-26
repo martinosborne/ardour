@@ -37,9 +37,11 @@
 #include <cmath>
 #include <cerrno>
 #include <limits.h>
+#include <regex>
+
+#include <giomm.h>
 
 #include <glibmm/datetime.h>
-#include <glibmm/threads.h>
 #include <glibmm/miscutils.h>
 #include <glibmm/fileutils.h>
 
@@ -112,10 +114,12 @@
 
 #include "ardour/rt_safe_delete.h"
 #include "ardour/silentfilesource.h"
+#include "ardour/scale.h"
 #include "ardour/send.h"
 #include "ardour/selection.h"
 #include "ardour/session.h"
 #include "ardour/session_directory.h"
+#include "ardour/session_metadata.h"
 #include "ardour/session_playlists.h"
 #include "ardour/session_route.h"
 #include "ardour/smf_source.h"
@@ -181,6 +185,7 @@ PBD::Signal<void()> Session::FeedbackDetected;
 PBD::Signal<void()> Session::SuccessfulGraphSort;
 PBD::Signal<void(std::string,std::string)> Session::VersionMismatch;
 PBD::Signal<void()> Session::AfterConnect;
+PBD::Signal<void()> Session::RouteTemplatesChanged;
 
 const samplecnt_t Session::bounce_chunk_size = 8192;
 static void clean_up_session_event (SessionEvent* ev) { delete ev; }
@@ -196,6 +201,7 @@ Session::Session (AudioEngine &eng,
                   bool unnamed,
                   samplecnt_t sr)
 	: HistoryOwner (X_("editor"))
+	, ScaleProvider (nullptr)
 	,  _playlists (new SessionPlaylists)
 	, _engine (eng)
 	, process_function (&Session::process_with_events)
@@ -255,6 +261,7 @@ Session::Session (AudioEngine &eng,
 	, _save_queued (false)
 	, _save_queued_pending (false)
 	, _no_save_signal (false)
+	, _misc_port_state (nullptr)
 	, _last_roll_location (0)
 	, _last_roll_or_reversal_location (0)
 	, _last_record_location (0)
@@ -283,6 +290,7 @@ Session::Session (AudioEngine &eng,
 	, _rt_thread_active (false)
 	, _rt_emit_pending (false)
 	, _ac_thread_active (0)
+	, _rec_info_queue (2048)
 	, step_speed (0)
 	, outbound_mtc_timecode_frame (0)
 	, next_quarter_frame_to_send (-1)
@@ -368,10 +376,13 @@ Session::Session (AudioEngine &eng,
 	_have_rec_enabled_track.store (0);
 	_have_rec_disabled_track.store (1);
 	_latency_recompute_pending.store (0);
+	_have_capture_info.store (false);
 	_suspend_timecode_transmission.store (0);
 	_update_pretty_names.store (0);
 	_seek_counter.store (0);
 	_butler_seek_counter.store (0);
+
+	ScaleProvider::set_key (new MusicalKey (60, _("Major")));
 
 	created_with = string_compose ("%1 %2", PROGRAM_NAME, revision);
 
@@ -398,6 +409,8 @@ Session::Session (AudioEngine &eng,
 		throw SessionException (_("Session initialization failed because Audio/MIDI engine is not running."));
 	}
 
+	load_misc_port_state ();
+
 	immediately_post_engine ();
 
 	bool need_template_resave = false;
@@ -406,6 +419,8 @@ Session::Session (AudioEngine &eng,
 	if (_is_new) {
 
 		Stateful::loading_state_version = CURRENT_SESSION_FILE_VERSION;
+
+		SessionMetadata::Metadata()->clear ();
 
 		if (create (mix_template, bus_profile, unnamed)) {
 			destroy ();
@@ -535,6 +550,8 @@ Session::Session (AudioEngine &eng,
 	IOPluginsChanged.connect_same_thread (*this, std::bind (&Session::resort_io_plugs, this));
 
 	TempoMap::MapChanged.connect_same_thread (*this, std::bind (&Session::tempo_map_changed, this));
+
+	RecordPassCompleted.connect_same_thread (*this, [&]() { record_info (std::weak_ptr<Track>(), -1, -1); });
 
 	emit_thread_start ();
 	auto_connect_thread_start ();
@@ -668,7 +685,7 @@ Session::destroy ()
 	_state_of_the_state = StateOfTheState (CannotSave | Deletion);
 
 	{
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		ltc_tx_cleanup();
 		if (_ltc_output_port) {
 			AudioEngine::instance()->unregister_port (_ltc_output_port);
@@ -686,7 +703,7 @@ Session::destroy ()
 	/* shutdown control surface protocols while we still have ports
 	 * and the engine to move data to any devices.
 	 */
-	ControlProtocolManager::instance().drop_protocols ();
+	ControlProtocolManager::instance().disestablish ();
 
 	_engine.remove_session ();
 
@@ -698,10 +715,10 @@ Session::destroy ()
 
 	/* remove I/O objects that we (the session) own */
 	_click_io.reset ();
-	_click_io_connection.disconnect ();
+	_click_io_connections.drop_connections ();
 
 	{
-		Glib::Threads::Mutex::Lock lm (controllables_lock);
+		PBD::Mutex::Lock lm (controllables_lock);
 		for (Controllables::iterator i = controllables.begin(); i != controllables.end(); ++i) {
 			(*i)->DropReferences (); /* EMIT SIGNAL */
 		}
@@ -716,12 +733,15 @@ Session::destroy ()
 
 	delete _engine_state;
 
+	delete _misc_port_state;
+	_misc_port_state = 0;
+
 	delete state_tree;
 	state_tree = 0;
 
 	{
 		/* unregister all lua functions, drop held references (if any) */
-		Glib::Threads::Mutex::Lock tm (lua_lock, Glib::Threads::TRY_LOCK);
+		PBD::Mutex::Lock tm (lua_lock, PBD::Mutex::TryLock);
 		if (_lua_cleanup) {
 			(*_lua_cleanup)();
 		}
@@ -746,11 +766,11 @@ Session::destroy ()
 	_io_graph_chain[0].reset ();
 	_io_graph_chain[1].reset ();
 
-	_io_tasklist.reset ();
-
 	_butler->drop_references ();
 	delete _butler;
 	_butler = 0;
+
+	_io_tasklist.reset ();
 
 	if (click_data != default_click) {
 		delete [] click_data;
@@ -833,7 +853,7 @@ Session::destroy ()
 
 	{
 		DEBUG_TRACE (DEBUG::Destruction, "delete sources\n");
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 		for (SourceMap::iterator i = sources.begin(); i != sources.end(); ++i) {
 			DEBUG_TRACE(DEBUG::Destruction, string_compose ("Dropping for source %1 ; pre-ref = %2\n", i->second->name(), i->second.use_count()));
 			i->second->drop_references ();
@@ -866,7 +886,7 @@ Session::destroy ()
 	 * those anymore, but they do leak memory if not removed
 	 */
 	while (!immediate_events.empty ()) {
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		SessionEvent *ev = immediate_events.front ();
 		DEBUG_TRACE (DEBUG::SessionEvents, string_compose ("Drop event: %1\n", enum_2_string (ev->type)));
 		immediate_events.pop_front ();
@@ -898,7 +918,7 @@ Session::destroy ()
 		/* unregister all dropped ports, process pending port deletion. */
 		// this may call ARDOUR::Port::drop ... jack_port_unregister ()
 		// jack1 cannot cope with removing ports while processing
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		AudioEngine::instance()->clear_pending_port_deletions ();
 	}
 
@@ -929,15 +949,15 @@ void
 Session::port_registry_changed()
 {
 	setup_bundles ();
-	_butler->delegate (std::bind (&Session::probe_ctrl_surfaces, this));
+
+	if (_engine.running() && !deletion_in_progress () && ControlProtocolManager::instance().session()) {
+		_butler->delegate (std::bind (&Session::probe_ctrl_surfaces, this));
+	}
 }
 
 void
 Session::probe_ctrl_surfaces()
 {
-	if (!_engine.running() || deletion_in_progress ()) {
-		return;
-	}
 	ControlProtocolManager::instance ().probe_midi_control_protocols ();
 }
 
@@ -950,20 +970,34 @@ Session::block_processing()
 	 * of the next cycle. So wait until any ongoing
 	 * process-callback returns.
 	 */
-	Glib::Threads::Mutex::Lock lm (_engine.process_lock());
+	PBD::Mutex::Lock lm (_engine.process_lock());
 	/* latency callback may be in process, wait until it completed */
-	Glib::Threads::Mutex::Lock lx (_engine.latency_lock());
+	PBD::Mutex::Lock lx (_engine.latency_lock());
 }
 
 void
 Session::setup_ltc ()
 {
 	_ltc_output_port = AudioEngine::instance()->register_output_port (DataType::AUDIO, X_("LTC-Out"), false, TransportGenerator);
+	reconnect_ltc_output ();
+	_ltc_output_port->ConnectedOrDisconnected.connect_same_thread (*this, std::bind (&Session::update_misc_port_state, this, IOChange (IOChange::ConnectionsChanged)));
+}
 
-	{
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+void
+Session::reconnect_ltc_output ()
+{
+	if (!_ltc_output_port) {
+		return;
+	}
+	XMLNode* n = _misc_port_state ? _misc_port_state->child ("LTC") : 0;
+	XMLNode* p = n ? n->child ("Port") : 0;
+	if (p) {
+		PBD::Unwinder uw (_reconnecting_routes_in_progress, true);
+		_ltc_output_port->disconnect_all ();
+		_ltc_output_port->set_state (*p, CURRENT_SESSION_FILE_VERSION);
 		/* TODO use auto-connect thread */
-		reconnect_ltc_output ();
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		_ltc_output_port->reconnect ();
 	}
 }
 
@@ -978,66 +1012,85 @@ Session::setup_click ()
 	_click_io.reset (new ClickIO (*this, X_("Click")));
 	_click_gain.reset (new Amp (*this, _("Fader"), gain_control, true));
 	_click_gain->activate ();
-	if (state_tree) {
-		setup_click_state (state_tree->root());
+
+	_click_io->add_port ("", DataType::AUDIO);
+
+	reconnect_click_output ();
+
+	click_io_resync_latency (true);
+
+	_click_io->changed.connect_same_thread (_click_io_connections, std::bind (&Session::update_misc_port_state, this, _1)); 
+	LatencyUpdated.connect_same_thread (_click_io_connections, std::bind (&Session::click_io_resync_latency, this, _1));
+}
+
+void
+Session::reconnect_click_output ()
+{
+	PBD::Unwinder uw (_reconnecting_routes_in_progress, true);
+	if (_misc_port_state) {
+		setup_click_state (_misc_port_state);
 	} else {
 		setup_click_state (0);
 	}
-	click_io_resync_latency (true);
-	LatencyUpdated.connect_same_thread (_click_io_connection, std::bind (&Session::click_io_resync_latency, this, _1));
 }
 
 void
 Session::setup_click_state (const XMLNode* node)
 {
-	const XMLNode* child = 0;
+	_click_io->disconnect ();
 
-	if (node && (child = find_named_node (*node, "Click")) != 0) {
+	const XMLNode* click = node ? find_named_node (*node, "Click") : 0;
 
-		/* existing state for Click */
-		int c = 0;
-
-		if (Stateful::loading_state_version < 3000) {
-			c = _click_io->set_state_2X (*child->children().front(), Stateful::loading_state_version, false);
-		} else {
-			const XMLNodeList& children (child->children());
-			XMLNodeList::const_iterator i = children.begin();
-			if ((c = _click_io->set_state (**i, Stateful::loading_state_version)) == 0) {
-				++i;
-				if (i != children.end()) {
-					c = _click_gain->set_state (**i, Stateful::loading_state_version);
-				}
-			}
+	if (click && Stateful::loading_state_version >= 3000) {
+		const XMLNode* io = click->child ("IO");
+		if (io) {
+			_click_io->set_port_state (*io, Stateful::loading_state_version);
 		}
-
-		if (c == 0) {
-			_clicking = Config->get_clicking ();
-
-		} else {
-
-			error << _("could not setup Click I/O") << endmsg;
-			_clicking = false;
+		const XMLNode* proc = click->child ("Processor");
+		if (proc) {
+			_click_gain->set_state (*proc, Stateful::loading_state_version);
 		}
+	}
 
-
-	} else {
-
-		/* default state for Click: dual-mono to first 2 physical outputs */
-
+	if (!click || Stateful::loading_state_version < 3000 || !_click_io->connected ()) {
+		/* connect to first two physical outputs */
 		vector<string> outs;
 		_engine.get_physical_outputs (DataType::AUDIO, outs);
-
-		for (uint32_t physport = 0; physport < 2; ++physport) {
-			if (outs.size() > physport) {
-				if (_click_io->add_port (outs[physport])) {
-					// relax, even though its an error
-				}
-			}
+		for (uint32_t physport = 0; physport < std::min<uint32_t> (2, outs.size()); ++physport) {
+			_click_io->connect (_click_io->nth (0), outs[physport]);
 		}
+	}
 
-		if (_click_io->n_ports () > ChanCount::ZERO) {
-			_clicking = Config->get_clicking ();
-		}
+	_clicking = Config->get_clicking ();
+}
+
+void
+Session::update_misc_port_state (IOChange change)
+{
+	if (!_misc_port_state) {
+		return;
+	}
+	if (0 == (change.type & IOChange::ConnectionsChanged)) {
+		return;
+	}
+	if (inital_connect_or_deletion_in_progress ()) {
+		return;
+	}
+	if (reconnection_in_progress ()) {
+		return;
+	}
+
+	if (_click_io) {
+		_misc_port_state->remove_nodes ("Click");
+		XMLNode* node = _misc_port_state->add_child ("Click");
+		node->add_child_nocopy (_click_io->get_state ());
+		node->add_child_nocopy (_click_gain->get_state ());
+	}
+
+	if (_ltc_output_port) {
+		_misc_port_state->remove_nodes ("LTC");
+		XMLNode* node = _misc_port_state->add_child ("LTC");
+		node->add_child_nocopy (_ltc_output_port->get_state ());
 	}
 }
 
@@ -1162,7 +1215,7 @@ Session::add_monitor_section ()
 	BOOST_MARK_ROUTE(r);
 
 	try {
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		r->input()->ensure_io (_master_out->output()->n_ports(), false);
 		r->output()->ensure_io (_master_out->output()->n_ports(), false);
 	} catch (...) {
@@ -1284,7 +1337,7 @@ Session::auto_connect_monitor_bus ()
 void
 Session::setup_route_monitor_sends (bool enable, bool need_process_lock)
 {
-	Glib::Threads::Mutex::Lock lx (AudioEngine::instance()->process_lock (), Glib::Threads::NOT_LOCK);
+	PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock (), PBD::Mutex::NotLock);
 	if (need_process_lock) {
 		/* Hold process lock while doing this so that we don't hear bits and
 		 * pieces of audio as we work on each route.
@@ -1526,7 +1579,7 @@ Session::add_surround_master ()
 	BOOST_MARK_ROUTE(r);
 
 	try {
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		r->input()->ensure_io (ChanCount (), false);
 		r->output()->ensure_io (ChanCount (DataType::AUDIO, 16), false);
 	} catch (...) {
@@ -1560,7 +1613,7 @@ Session::auto_connect_surround_master ()
 	std::shared_ptr<IO> io    = _surround_master->output ();
 	uint32_t            limit = io->n_ports ().n_audio ();
 
-	Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+	PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 	/* connect binaural outputs, port 12, 13 */
 	for (uint32_t n = 12, p = 0; n < limit && outputs.size () > p; ++n, ++p) {
 		std::shared_ptr<AudioPort> ap = io->audio (n);
@@ -1581,7 +1634,7 @@ Session::auto_connect_surround_master ()
 void
 Session::setup_route_surround_sends (bool enable, bool need_process_lock)
 {
-	Glib::Threads::Mutex::Lock lx (AudioEngine::instance()->process_lock (), Glib::Threads::NOT_LOCK);
+	PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock (), PBD::Mutex::NotLock);
 	if (need_process_lock) {
 		/* Hold process lock while doing this so that we don't hear bits and
 		 * pieces of audio as we work on each route.
@@ -1620,7 +1673,7 @@ Session::add_master_bus (ChanCount const& count)
 	BOOST_MARK_ROUTE(r);
 
 	{
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		r->input()->ensure_io (count, false);
 		r->output()->ensure_io (count, false);
 	}
@@ -2236,9 +2289,34 @@ Session::enable_record ()
 }
 
 void
-Session::set_all_tracks_record_enabled (bool enable )
+Session::set_all_tracks_record_enabled (bool enable)
 {
 	set_controls (route_list_to_control_list (routes.reader (), &Stripable::rec_enable_control), enable, Controllable::NoGroup);
+}
+
+void
+Session::toggle_all_tracks_record_enabled ()
+{
+	std::shared_ptr<AutomationControlList> acl (route_list_to_control_list (routes.reader (), &Stripable::rec_enable_control));
+	bool any_disarmed = false;
+	bool any_armed = false;
+
+	for (auto const & c : *acl) {
+		if (c->get_value()) {
+			any_armed = true;
+		} else {
+			any_disarmed = true;
+		}
+	}
+
+	if (any_armed && any_disarmed) {
+		/* inconsistent, do disable */
+		set_controls (acl, false, Controllable::NoGroup);
+	} else if (any_armed) {
+		set_controls (acl, false, Controllable::NoGroup);
+	} else if (any_disarmed) {
+		set_controls (acl, true, Controllable::NoGroup);
+	}
 }
 
 void
@@ -2248,7 +2326,9 @@ Session::disable_record (bool rt_context, bool force)
 
 	if ((rs = (RecordState) _record_status.load ()) != Disabled) {
 
-		if (!Config->get_latched_record_enable () || force) {
+		bool keep_rec_armed = Config->get_latched_record_enable () || transport_master_is_external ();
+
+		if (!keep_rec_armed || force) {
 			_record_status.store (Disabled);
 			send_immediate_mmc (MIDI::MachineControlCommand (MIDI::MachineControl::cmdRecordExit));
 		} else {
@@ -2293,13 +2373,11 @@ Session::maybe_enable_record (bool rt_context)
 
 	_record_status.store (Enabled);
 
-	// TODO make configurable, perhaps capture-buffer-seconds dependnet?
-	bool quick_start = true;
 
 	/* Save pending state of which sources the next record will use,
 	 * which gives us some chance of recovering from a crash during the record.
 	 */
-	if (!rt_context && (!quick_start || _transport_fsm->transport_speed() == 0)) {
+	if (!rt_context && (!_have_capture_info || _transport_fsm->transport_speed() == 0)) {
 		save_state ("", true);
 	}
 
@@ -2308,22 +2386,6 @@ Session::maybe_enable_record (bool rt_context)
 		if (!config.get_punch_in() || 0 == locations()->auto_punch_location ()) {
 			enable_record ();
 		}
-		/* When rolling, start recording immediately.
-		 * Do not wait for .pending state save to complete
-		 * because that may take some time (up to a second
-		 * for huge sessions).
-		 *
-		 * This is potentially dangerous!! If a crash happens
-		 * while recording before the .pending save completed,
-		 * the data until then may be lost or overwritten.
-		 * (However disk-writer buffers are usually longer,
-		 *  compared to the time it takes to save a session.
-		 *  disk I/O may not be a bottleneck either. Except
-		 *  perhaps plugin-state saves taking a lock.
-		 */
-		 if (!rt_context && quick_start) {
-			 save_state ("", true);
-		 }
 	} else {
 		send_immediate_mmc (MIDI::MachineControlCommand (MIDI::MachineControl::cmdRecordPause));
 		RecordStateChanged (); /* EMIT SIGNAL */
@@ -2453,7 +2515,7 @@ Session::set_block_size (pframes_t nframes)
 
 	DEBUG_TRACE (DEBUG::LatencyCompensation, "Session::set_block_size -> update worst i/o latency\n");
 	/* when this is called from the auto-connect thread, the process-lock is held */
-	Glib::Threads::Mutex::Lock lx (_update_latency_lock);
+	PBD::Mutex::Lock lx (_update_latency_lock);
 	set_worst_output_latency ();
 	set_worst_input_latency ();
 }
@@ -2686,6 +2748,64 @@ Session::find_route_name (string const & base, uint32_t& id, string& name, bool 
 		}
 	}
 
+	/* compare to Route::set_name_sequence */
+#if defined(PLATFORM_WINDOWS) && defined(COMPILER_MINGW)
+	Glib::ustring base_ustring (base);
+	Glib::RefPtr<Glib::Regex> sequence_regex = Glib::Regex::create ("^(.*) (\\d+)\\.\\.(\\d+)$");
+	Glib::MatchInfo matches;
+	bool found = sequence_regex->match (base_ustring, matches);
+#else
+	std::regex sequence_regex ("^(.*) (\\d+)\\.\\.(\\d+)$");
+	std::smatch matches;
+	bool found = std::regex_search (base, matches, sequence_regex);
+#endif
+	bool numeric = true;
+
+	if (!found) {
+#if defined(PLATFORM_WINDOWS) && defined(COMPILER_MINGW)
+		Glib::RefPtr<Glib::Regex> sequence_regex = Glib::Regex::create ("^(.*) ([[:alpha:]])\\.\\.([[:alpha:]])$");
+		found = sequence_regex->match (base_ustring, matches);
+#else
+		std::regex sequence_regex ("^(.*) ([[:alpha:]])\\.\\.([[:alpha:]])$");
+		found = std::regex_search (base, matches, sequence_regex);
+#endif
+		numeric = false;
+	}
+
+#if defined(PLATFORM_WINDOWS) && defined(COMPILER_MINGW)
+	if (found && matches.matches() && matches.get_match_count() == 4) {
+		std::string start (matches.fetch(2));
+#else
+	if (found && !matches.empty() && matches.size() == 4) {
+		std::string start (matches[2]);
+#endif
+		for (uint32_t i = 1; i < id; ++i) {
+			if (numeric) {
+				start = ARDOUR::bump_name_number (start);
+			} else {
+				start = ARDOUR::bump_name_abc (start);
+			}
+		}
+		while (id < (UINT_MAX-1)) { // start <= end
+#if defined(PLATFORM_WINDOWS) && defined(COMPILER_MINGW)
+			name = string_compose ("%1 %2", std::string(matches.fetch(1)), start);
+#else
+			name = string_compose ("%1 %2", matches[1], start);
+#endif
+
+			if (route_by_name (name) == 0) {
+				return true;
+			}
+
+			if (numeric) {
+				start = ARDOUR::bump_name_number (start);
+			} else {
+				start = ARDOUR::bump_name_abc (start);
+			}
+			++id;
+		}
+	}
+
 	/* if we have "base 1" already, it doesn't make sense to add "base"
 	 * if "base 1" has been deleted, adding "base" is no worse than "base 1"
 	 */
@@ -2787,7 +2907,7 @@ Session::new_midi_track (const ChanCount& input, const ChanCount& output, bool s
 			BOOST_MARK_TRACK (track);
 
 			{
-				Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+				PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 				if (track->input()->ensure_io (input, false )) {
 					error << "cannot configure " << input << " out configuration for new midi track" << endmsg;
 					goto failed;
@@ -2871,7 +2991,7 @@ Session::new_midi_route (std::shared_ptr<RouteGroup> route_group, uint32_t how_m
 			BOOST_MARK_ROUTE(bus);
 
 			{
-				Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+				PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 
 				if (bus->input()->ensure_io (ChanCount(DataType::MIDI, 1), false)) {
 					error << _("cannot configure new midi bus input") << endmsg;
@@ -3049,7 +3169,7 @@ Session::new_audio_routes_tracks_bulk (RouteList& routes, AudioTrackList& tracks
 			BOOST_MARK_TRACK (track);
 
 			{
-				Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+				PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 
 				if (track->input()->ensure_io (ChanCount(DataType::AUDIO, input_channels), false)) {
 					error << string_compose (
@@ -3164,7 +3284,7 @@ Session::new_audio_route (int input_channels, int output_channels, std::shared_p
 			BOOST_MARK_ROUTE(bus);
 
 			{
-				Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+				PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 
 				if (bus->input()->ensure_io (ChanCount(DataType::AUDIO, input_channels), false)) {
 					error << string_compose (_("cannot configure %1 in/%2 out configuration for new audio track"),
@@ -3449,7 +3569,7 @@ Session::new_route_from_template (uint32_t how_many, PresentationInfo::order_t i
 				   loading this normally happens in a different way.
 				*/
 
-				Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+				PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 
 				IOChange change (IOChange::Type (IOChange::ConfigurationChanged | IOChange::ConnectionsChanged));
 				change.after = route->input()->n_ports();
@@ -3485,7 +3605,7 @@ Session::new_route_from_template (uint32_t how_many, PresentationInfo::order_t i
 
 	if (!ret.empty()) {
 		/* set/unset monitor-send */
-		Glib::Threads::Mutex::Lock lm (_engine.process_lock());
+		PBD::Mutex::Lock lm (_engine.process_lock());
 		for (RouteList::iterator x = ret.begin(); x != ret.end(); ++x) {
 			if ((*x)->can_monitor ()) {
 				if (_monitor_out) {
@@ -3632,6 +3752,7 @@ Session::add_routes_inner (RouteList& new_routes, bool input_auto_connect, bool 
 					mt->StepEditStatusChange.connect_same_thread (*this, std::bind (&Session::step_edit_status_change, this, _1));
 					mt->presentation_info().PropertyChanged.connect_same_thread (*this, std::bind (&Session::midi_track_presentation_info_changed, this, _1, std::weak_ptr<MidiTrack>(mt)));
 				}
+				tr->RecordInfo.connect_same_thread (*this, std::bind (&Session::record_info, this, std::weak_ptr<Track> (tr), _1, _2));
 			}
 
 			if (r->triggerbox()) {
@@ -3679,7 +3800,7 @@ Session::add_routes_inner (RouteList& new_routes, bool input_auto_connect, bool 
 	}
 
 	if (_monitor_out && !loading()) {
-		Glib::Threads::Mutex::Lock lm (_engine.process_lock());
+		PBD::Mutex::Lock lm (_engine.process_lock());
 
 		for (RouteList::iterator x = new_routes.begin(); x != new_routes.end(); ++x) {
 			if ((*x)->can_monitor ()) {
@@ -3689,7 +3810,7 @@ Session::add_routes_inner (RouteList& new_routes, bool input_auto_connect, bool 
 	}
 
 	if (_surround_master && !loading()) {
-		Glib::Threads::Mutex::Lock lm (_engine.process_lock());
+		PBD::Mutex::Lock lm (_engine.process_lock());
 		for (auto & r : new_routes) {
 			r->enable_surround_send ();
 		}
@@ -3878,7 +3999,7 @@ Session::remove_routes (std::shared_ptr<RouteList> routes_to_remove)
 			(*iter)->output()->disconnect ();
 
 			if (!deletion_in_progress ()) {
-				Glib::Threads::Mutex::Lock lx (AudioEngine::instance()->process_lock (), Glib::Threads::NOT_LOCK);
+				PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock (), PBD::Mutex::NotLock);
 				ProcessorChangeBlocker pcb (this, false);
 
 				if ((*iter)->internal_return() || (_monitor_out && (*iter)->can_monitor ())) {
@@ -4766,7 +4887,7 @@ Session::playlist_region_added (std::weak_ptr<Region> w)
 
 	/* If so, update the session range markers */
 	if (!in.empty ()) {
-		maybe_update_session_range (r->position (), r->end ());
+		maybe_update_session_range (r->position (), r->end_position ());
 	}
 }
 
@@ -4829,7 +4950,7 @@ Session::find_whole_file_parent (std::shared_ptr<Region const> child) const
 	RegionFactory::RegionMap::const_iterator i;
 	std::shared_ptr<Region> region;
 
-	Glib::Threads::Mutex::Lock lm (region_lock);
+	PBD::Mutex::Lock lm (region_lock);
 
 	for (i = regions.begin(); i != regions.end(); ++i) {
 
@@ -4875,7 +4996,7 @@ Session::destroy_sources (list<std::shared_ptr<Source> > const& srcs)
 	for (list<std::shared_ptr<Source> >::const_iterator s = srcs.begin(); s != srcs.end(); ++s) {
 
 		{
-			Glib::Threads::Mutex::Lock ls (source_lock);
+			PBD::Mutex::Lock ls (source_lock);
 			/* remove from the main source list */
 			sources.erase ((*s)->id());
 		}
@@ -4965,7 +5086,7 @@ Session::add_source (std::shared_ptr<Source> source)
 	entry.second = source;
 
 	{
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 		result = sources.insert (entry);
 	}
 
@@ -5016,7 +5137,7 @@ Session::remove_source (std::weak_ptr<Source> src, bool drop_references)
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 
 		if ((i = sources.find (source->id())) != sources.end()) {
 			sources.erase (i);
@@ -5054,7 +5175,7 @@ Session::remove_source (std::weak_ptr<Source> src, bool drop_references)
 std::shared_ptr<Source>
 Session::source_by_id (const PBD::ID& id)
 {
-	Glib::Threads::Mutex::Lock lm (source_lock);
+	PBD::Mutex::Lock lm (source_lock);
 	SourceMap::iterator i;
 	std::shared_ptr<Source> source;
 
@@ -5072,7 +5193,7 @@ Session::audio_source_by_path_and_channel (const string& path, uint16_t chn) con
 	   as a property.
 	*/
 
-	Glib::Threads::Mutex::Lock lm (source_lock);
+	PBD::Mutex::Lock lm (source_lock);
 
 	for (SourceMap::const_iterator i = sources.begin(); i != sources.end(); ++i) {
 		std::shared_ptr<AudioFileSource> afs
@@ -5093,7 +5214,7 @@ Session::midi_source_by_path (const std::string& path, bool need_source_lock) co
 	   for unique identification, in addition to a path.
 	*/
 
-	Glib::Threads::Mutex::Lock lm (source_lock, Glib::Threads::NOT_LOCK);
+	PBD::Mutex::Lock lm (source_lock, PBD::Mutex::NotLock);
 	if (need_source_lock) {
 		lm.acquire ();
 	}
@@ -5116,7 +5237,7 @@ uint32_t
 Session::count_sources_by_origin (const string& path)
 {
 	uint32_t cnt = 0;
-	Glib::Threads::Mutex::Lock lm (source_lock);
+	PBD::Mutex::Lock lm (source_lock);
 
 	for (SourceMap::const_iterator i = sources.begin(); i != sources.end(); ++i) {
 		std::shared_ptr<FileSource> fs
@@ -5518,7 +5639,7 @@ Session::create_midi_source_by_stealing_name (std::shared_ptr<Track> track)
 bool
 Session::playlist_is_active (std::shared_ptr<Playlist> playlist)
 {
-	Glib::Threads::Mutex::Lock lm (_playlists->lock);
+	PBD::Mutex::Lock lm (_playlists->lock);
 	for (PlaylistSet::iterator i = _playlists->playlists.begin(); i != _playlists->playlists.end(); i++) {
 		if ( (*i) == playlist ) {
 			return true;
@@ -5579,7 +5700,7 @@ Session::load_io_plugin (std::shared_ptr<IOPlug> ioplugin)
 	{
 		RCUWriter<IOPlugList> writer (_io_plugins);
 		std::shared_ptr<IOPlugList> iop = writer.get_copy ();
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		ioplugin->ensure_io ();
 		iop->push_back (ioplugin);
 		ioplugin->LatencyChanged.connect_same_thread (*this, std::bind (&Session::update_latency_compensation, this, true, false));
@@ -5614,7 +5735,7 @@ Session::register_lua_function (
 		const LuaScriptParamList& args
 		)
 {
-	Glib::Threads::Mutex::Lock lm (lua_lock);
+	PBD::Mutex::Lock lm (lua_lock);
 
 	lua_State* L = lua.getState();
 
@@ -5634,7 +5755,7 @@ Session::register_lua_function (
 void
 Session::unregister_lua_function (const std::string& name)
 {
-	Glib::Threads::Mutex::Lock lm (lua_lock);
+	PBD::Mutex::Lock lm (lua_lock);
 	(*_lua_del)(name); // throws luabridge::LuaException
 	lua.collect_garbage ();
 	lm.release();
@@ -5646,7 +5767,7 @@ Session::unregister_lua_function (const std::string& name)
 std::vector<std::string>
 Session::registered_lua_functions ()
 {
-	Glib::Threads::Mutex::Lock lm (lua_lock);
+	PBD::Mutex::Lock lm (lua_lock);
 	std::vector<std::string> rv;
 
 	try {
@@ -5670,7 +5791,7 @@ void
 Session::try_run_lua (pframes_t nframes)
 {
 	if (_n_lua_scripts == 0) return;
-	Glib::Threads::Mutex::Lock tm (lua_lock, Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock tm (lua_lock, PBD::Mutex::TryLock);
 	if (tm.locked ()) {
 		try { (*_lua_run)(nframes); } catch (...) { }
 		lua.collect_garbage_step ();
@@ -5916,7 +6037,7 @@ Session::graph_reordered (bool called_from_backend)
 std::optional<samplecnt_t>
 Session::available_capture_duration ()
 {
-	Glib::Threads::Mutex::Lock lm (space_lock);
+	PBD::Mutex::Lock lm (space_lock);
 
 	if (_total_free_4k_blocks_uncertain) {
 		return std::optional<samplecnt_t> ();
@@ -5973,7 +6094,7 @@ Session::ensure_buffers_unlocked (ChanCount howmany)
 	if (_required_thread_buffers >= howmany) {
 		return;
 	}
-	Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+	PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 	ensure_buffers (howmany);
 }
 
@@ -7369,7 +7490,7 @@ Session::update_latency (bool playback)
 	 *  IO::* uses  BLOCK_PROCESS_CALLBACK to prevent concurrency,
 	 *  so the same has to be done here to prevent a race.
 	 */
-	Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock (), Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock (), PBD::Mutex::TryLock);
 	if (!lm.locked()) {
 		/* IO::ensure_ports() calls jack_port_register() while holding the process-lock,
 		 * JACK2 may block and call JACKAudioBackend::_latency_callback() which
@@ -7425,7 +7546,7 @@ Session::update_latency (bool playback)
 		 */
 
 		/* prevent any concurrent latency updates */
-		Glib::Threads::Mutex::Lock lx (_update_latency_lock);
+		PBD::Mutex::Lock lx (_update_latency_lock);
 		update_route_latency (true, /*apply_to_delayline*/ true, NULL);
 
 		/* release before emitting signals */
@@ -7434,7 +7555,7 @@ Session::update_latency (bool playback)
 	} else {
 		/* process lock is not needed to update worst-case latency */
 		lm.release ();
-		Glib::Threads::Mutex::Lock lx (_update_latency_lock);
+		PBD::Mutex::Lock lx (_update_latency_lock);
 		update_route_latency (false, false, NULL);
 	}
 
@@ -7450,10 +7571,10 @@ Session::update_latency (bool playback)
 	set_owned_port_public_latency (playback);
 
 	if (playback) {
-		Glib::Threads::Mutex::Lock lx (_update_latency_lock);
+		PBD::Mutex::Lock lx (_update_latency_lock);
 		set_worst_output_latency ();
 	} else {
-		Glib::Threads::Mutex::Lock lx (_update_latency_lock);
+		PBD::Mutex::Lock lx (_update_latency_lock);
 		set_worst_input_latency ();
 	}
 
@@ -7538,7 +7659,7 @@ Session::update_latency_compensation (bool force_whole_graph, bool called_from_b
 	 * GUI thread (via route_processors_changed) and
 	 * auto_connect_thread_run may race.
 	 */
-	Glib::Threads::Mutex::Lock lx (_update_latency_lock, Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock lx (_update_latency_lock, PBD::Mutex::TryLock);
 	if (!lx.locked()) {
 		/* no need to do this twice */
 		return;
@@ -7584,7 +7705,7 @@ Session::update_latency_compensation (bool force_whole_graph, bool called_from_b
 		DEBUG_TRACE (DEBUG::LatencyCompensation, "update_latency_compensation: directly apply to routes\n");
 		lx.release (); // XXX cannot hold this lock when acquiring process_lock ?!
 #ifndef MIXBUS
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock (), Glib::Threads::NOT_LOCK);
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock (), PBD::Mutex::NotLock);
 #endif
 		lm.acquire ();
 
@@ -7640,20 +7761,6 @@ std::shared_ptr<PBD::Controllable>
 Session::recently_touched_controllable () const
 {
 	return _recently_touched_controllable.lock ();
-}
-
-void
-Session::reconnect_ltc_output ()
-{
-	if (_ltc_output_port) {
-		string src = Config->get_ltc_output_port();
-
-		_ltc_output_port->disconnect_all ();
-
-		if (src != _("None") && !src.empty())  {
-			_ltc_output_port->connect (src);
-		}
-	}
 }
 
 void
@@ -7824,7 +7931,7 @@ Session::auto_connect_route (std::shared_ptr<Route> route,
 		const ChanCount& input_offset,
 		const ChanCount& output_offset)
 {
-	Glib::Threads::Mutex::Lock lx (_auto_connect_queue_lock);
+	PBD::Mutex::Lock lx (_auto_connect_queue_lock);
 
 	DEBUG_TRACE (DEBUG::PortConnectAuto,
 	             string_compose ("Session::auto_connect_route '%1' ci: %2 co: %3 is=(%4) os=(%5) io=(%6) oo=(%7)\n",
@@ -7853,6 +7960,14 @@ void
 Session::queue_latency_recompute ()
 {
 	_latency_recompute_pending.fetch_add (1);
+	auto_connect_thread_wakeup ();
+}
+
+void
+Session::record_info (std::weak_ptr<Track> t, samplecnt_t s, samplepos_t l)
+{
+	RecordInfo ri (t, s, l);
+	_rec_info_queue.push_back (ri);
 	auto_connect_thread_wakeup ();
 }
 
@@ -7959,7 +8074,7 @@ Session::auto_connect_thread_start ()
 		return;
 	}
 
-	Glib::Threads::Mutex::Lock lx (_auto_connect_queue_lock);
+	PBD::Mutex::Lock lx (_auto_connect_queue_lock);
 	while (!_auto_connect_queue.empty ()) {
 		_auto_connect_queue.pop ();
 	}
@@ -7981,7 +8096,7 @@ Session::auto_connect_thread_terminate ()
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lx (_auto_connect_queue_lock);
+		PBD::Mutex::Lock lx (_auto_connect_queue_lock);
 		while (!_auto_connect_queue.empty ()) {
 			_auto_connect_queue.pop ();
 		}
@@ -8015,7 +8130,7 @@ Session::auto_connect_thread_run ()
 	PBD::notify_event_loops_about_thread_creation (pthread_self(), X_("autoconnect"), 1024);
 	pthread_mutex_lock (&_auto_connect_mutex);
 
-	Glib::Threads::Mutex::Lock lx (_auto_connect_queue_lock);
+	PBD::Mutex::Lock lx (_auto_connect_queue_lock);
 	while (_ac_thread_active.load ()) {
 
 		if (!_auto_connect_queue.empty ()) {
@@ -8026,7 +8141,7 @@ Session::auto_connect_thread_run ()
 			 *   graph_order_callback() -> resort_routes() -> direct_feeds_according_to_reality () -> backend::connected_to()
 			 * Ardour::IO uses the process-lock to avoid concurrency, too
 			 */
-			Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+			PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 
 			while (!_auto_connect_queue.empty ()) {
 				const AutoConnectRequest ar (_auto_connect_queue.front());
@@ -8065,7 +8180,7 @@ Session::auto_connect_thread_run ()
 		if (_engine.port_deletions_pending ().read_space () > 0) {
 			// this may call ARDOUR::Port::drop ... jack_port_unregister ()
 			// jack1 cannot cope with removing ports while processing
-			Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+			PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 			_engine.clear_pending_port_deletions ();
 		}
 
@@ -8075,6 +8190,39 @@ Session::auto_connect_thread_run ()
 			pthread_cond_wait (&_auto_connect_cond, &_auto_connect_mutex);
 			lx.acquire ();
 		}
+
+		{
+			Glib::RefPtr<Gio::File> rf;
+			Glib::RefPtr<Gio::FileOutputStream> os ;
+			RecordInfo ri;
+			while (_rec_info_queue.pop_front (ri)) {
+				if (ri.samples < 0 && ri.start < 0) {
+					os.reset ();
+					rf.reset ();
+					remove_pending_record_log ();
+					_have_capture_info = false;
+					continue;
+				}
+				std::shared_ptr<Track> t = ri.track.lock();
+				if (!t) {
+					continue;
+				}
+				if (!rf) {
+					std::string reclog = Glib::build_filename (session_directory().root_path(), legalize_for_path (snap_name() + recordlog_suffix));
+					rf = Gio::File::create_for_path (reclog);
+				}
+				if (!os) {
+					os = rf->append_to ();
+				}
+					_have_capture_info = true;
+				os->write (string_compose ("%1 %2 %3", t->id().to_s (), ri.start, ri.samples));
+				for (auto const& s : t->capture_source_paths ()) {
+					os->write (string_compose (" %1:%2",s.size(), s));
+				}
+				os->write ("\n");
+			}
+		}
+
 	}
 	lx.release ();
 	pthread_mutex_unlock (&_auto_connect_mutex);
@@ -8128,7 +8276,30 @@ Session::maybe_update_tempo_from_midiclock_tempo (float bpm)
 void
 Session::send_mclk_for_cycle (samplepos_t start_sample, samplepos_t end_sample, pframes_t n_samples, samplecnt_t pre_roll)
 {
-	midi_clock->tick (start_sample, end_sample, n_samples, pre_roll);
+	Location* loc = _locations->auto_loop_location ();
+
+	if (loc && get_play_loop () && n_samples > 0 && pre_roll == 0) {
+		const samplepos_t loop_start = loc->start_sample ();
+		const samplepos_t loop_end   = loc->end_sample ();
+		const samplecnt_t looplen    = loop_end - loop_start;
+
+		samplecnt_t remain = n_samples;
+		samplepos_t start  = start_sample;
+
+		while (remain > 0) {
+			if (start >= loop_end) {
+				sampleoffset_t start_off = (start - loop_start) % looplen;
+				start = loop_start + start_off;
+			}
+
+			samplecnt_t move = std::min<samplecnt_t> (remain, loop_end - start);
+			midi_clock->tick (start, start + move, move, 0);
+			remain -= move;
+			start  += move;
+		}
+	} else {
+		midi_clock->tick (start_sample, end_sample, n_samples, pre_roll);
+	}
 }
 
 void
@@ -8146,7 +8317,7 @@ Session::had_destructive_tracks() const
 bool
 Session::nth_mixer_scene_valid (size_t nth) const
 {
-	Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+	PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 	if (_mixer_scenes.size () <= nth) {
 		return false;
 	}
@@ -8161,7 +8332,7 @@ Session::apply_nth_mixer_scene (size_t nth)
 {
 	std::shared_ptr<MixerScene> scene;
 	{
-		Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+		PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 		if (_mixer_scenes.size () <= nth) {
 			return false;
 		}
@@ -8181,7 +8352,7 @@ Session::apply_nth_mixer_scene (size_t nth, RouteList const& rl)
 {
 	std::shared_ptr<MixerScene> scene;
 	{
-		Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+		PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 		if (_mixer_scenes.size () <= nth) {
 			return false;
 		}
@@ -8219,13 +8390,13 @@ Session::store_nth_mixer_scene (size_t nth)
 std::shared_ptr<MixerScene>
 Session::nth_mixer_scene (size_t nth, bool create_if_missing)
 {
-	Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+	PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 	if (create_if_missing) {
 		if (_mixer_scenes.size() > nth && _mixer_scenes[nth]) {
 			return _mixer_scenes[nth];
 		}
 		lm.release ();
-		Glib::Threads::RWLock::WriterLock lw (_mixer_scenes_lock);
+		PBD::RWLock::WriterLock lw (_mixer_scenes_lock);
 		if (_mixer_scenes.size() <= nth) {
 			_mixer_scenes.resize (nth + 1);
 		}
@@ -8241,7 +8412,7 @@ Session::nth_mixer_scene (size_t nth, bool create_if_missing)
 std::vector<std::shared_ptr<MixerScene>>
 Session::mixer_scenes () const
 {
-	Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+	PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 	return _mixer_scenes;
 }
 

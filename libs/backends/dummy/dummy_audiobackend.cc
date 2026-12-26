@@ -19,11 +19,14 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
-#include <math.h>
-#include <sys/time.h>
-#include <stdlib.h>
+#include <cmath>
+#include <cstdlib>
 
 #include <glibmm.h>
+
+#if defined COMPILER_MSVC && defined WAF_BUILD
+#define NOMINMAX
+#endif
 
 #ifdef PLATFORM_WINDOWS
 #include <windows.h>
@@ -1423,7 +1426,7 @@ static const float _demolition[] = {
 
 void DummyAudioPort::generate (const pframes_t n_samples)
 {
-	Glib::Threads::Mutex::Lock lm (generator_lock);
+	PBD::Mutex::Lock lm (generator_lock);
 	if (_gen_cycle) {
 		return;
 	}
@@ -1685,7 +1688,7 @@ DummyMidiPort::setup_generator (int seq_id, const float sr)
 
 void DummyMidiPort::midi_generate (const pframes_t n_samples)
 {
-	Glib::Threads::Mutex::Lock lm (generator_lock);
+	PBD::Mutex::Lock lm (generator_lock);
 	if (_gen_cycle) {
 		return;
 	}

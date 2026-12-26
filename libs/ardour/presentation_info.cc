@@ -47,7 +47,7 @@ using std::string;
 string PresentationInfo::state_node_name = X_("PresentationInfo");
 
 PBD::Signal<void(PropertyChange const &)> PresentationInfo::Change;
-Glib::Threads::Mutex PresentationInfo::static_signal_lock;
+PBD::Mutex PresentationInfo::static_signal_lock;
 std::atomic<int> PresentationInfo::_change_signal_suspended (0);
 PBD::PropertyChange PresentationInfo::_pending_static_changes;
 int PresentationInfo::selection_counter= 0;
@@ -58,6 +58,7 @@ namespace ARDOUR {
 		PBD::PropertyDescriptor<uint32_t> order;
 		PBD::PropertyDescriptor<uint32_t> color;
 		PBD::PropertyDescriptor<bool>     trigger_track;
+		PBD::PropertyDescriptor<bool>     transient;
 	}
 }
 
@@ -70,7 +71,7 @@ PresentationInfo::suspend_change_signal ()
 void
 PresentationInfo::unsuspend_change_signal ()
 {
-	Glib::Threads::Mutex::Lock lm (static_signal_lock);
+	PBD::Mutex::Lock lm (static_signal_lock);
 
 	if (PBD::atomic_dec_and_test (_change_signal_suspended)) {
 
@@ -104,7 +105,7 @@ PresentationInfo::send_static_change (const PropertyChange& what_changed)
 
 
 	if (_change_signal_suspended.load ()) {
-		Glib::Threads::Mutex::Lock lm (static_signal_lock);
+		PBD::Mutex::Lock lm (static_signal_lock);
 		_pending_static_changes.add (what_changed);
 		return;
 	}
@@ -273,6 +274,22 @@ PresentationInfo::set_hidden (bool yn)
 
 		send_change (PropertyChange (Properties::hidden));
 		send_static_change (PropertyChange (Properties::hidden));
+	}
+}
+
+void
+PresentationInfo::set_transient (bool yn)
+{
+	if (yn != transient()) {
+
+		if (yn) {
+			_flags = Flag (_flags | Transient);
+		} else {
+			_flags = Flag (_flags & ~Transient);
+		}
+
+		send_change (PropertyChange (Properties::transient));
+		send_static_change (PropertyChange (Properties::transient));
 	}
 }
 

@@ -33,7 +33,6 @@
 #include <algorithm>
 
 #include "pbd/gstdio_compat.h"
-#include <glibmm/threads.h>
 #include <glibmm/miscutils.h>
 #include <glibmm/fileutils.h>
 #include "pbd/xml++.h"
@@ -61,6 +60,7 @@ using namespace PBD;
 
 Source::Source (Session& s, DataType type, const string& name, Flag flags)
 	: SessionObject(s, name)
+	, ScaleProvider (&s)
 	, _type(type)
 	, _flags(flags)
 	, _natural_position(0)
@@ -76,6 +76,7 @@ Source::Source (Session& s, DataType type, const string& name, Flag flags)
 
 Source::Source (Session& s, const XMLNode& node)
 	: SessionObject(s, "unnamed source")
+	, ScaleProvider (&s)
 	, _type(DataType::AUDIO)
 	, _flags (Flag (Writable|CanRename))
 	, _natural_position(0)
@@ -319,7 +320,7 @@ Source::set_cue_state (XMLNode const & cues, int /* version */)
 bool
 Source::has_been_analysed() const
 {
-	Glib::Threads::Mutex::Lock lm (_analysis_lock);
+	PBD::Mutex::Lock lm (_analysis_lock);
 	return _analysed;
 }
 
@@ -332,7 +333,7 @@ Source::set_been_analysed (bool yn)
 		}
 	}
 	if (yn != _analysed) {
-		Glib::Threads::Mutex::Lock lm (_analysis_lock);
+		PBD::Mutex::Lock lm (_analysis_lock);
 		_analysed = yn;
 	}
 	AnalysisChanged(); // EMIT SIGNAL

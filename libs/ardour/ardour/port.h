@@ -28,6 +28,8 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#include "pbd/rwlock.h"
 #include "pbd/signals.h"
 
 #include "ardour/data_type.h"
@@ -88,6 +90,8 @@ public:
 	bool connected_to (std::string const &) const;
 	int connect (std::string const &);
 	int disconnect (std::string const &);
+
+	void initial_v2_connection (std::string const &);
 
 	/* connection by Port* */
 	bool connected_to (Port *) const;
@@ -208,7 +212,7 @@ private:
 	/* ports that we are connected to, kept so that we can
 	 * reconnect to the backend when required
 	 */
-	mutable Glib::Threads::RWLock        _connections_lock;
+	mutable PBD::RWLock                  _connections_lock;
 	ConnectionSet                        _int_connections;
 	std::map<std::string, ConnectionSet> _ext_connections;
 

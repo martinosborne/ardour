@@ -52,7 +52,7 @@ public:
 		}
 		samplepos_t when = p->session().audible_sample ();
 
-		Glib::Threads::Mutex::Lock lm (_history_mutex);
+		PBD::Mutex::Lock lm (_history_mutex);
 		auto it = _history.lower_bound (when);
 		if (it != _history.begin ()) {
 			--it;
@@ -74,7 +74,7 @@ public:
 			return;
 		}
 		double value = p->get_parameter (_parameter_num);
-		Glib::Threads::Mutex::Lock lm (_history_mutex);
+		PBD::Mutex::Lock lm (_history_mutex);
 		if (_flush) {
 			_flush = false;
 			_history.clear ();
@@ -103,7 +103,7 @@ public:
 
 private:
 	std::map<samplepos_t, double> _history;
-	mutable Glib::Threads::Mutex  _history_mutex;
+	mutable PBD::Mutex  _history_mutex;
 	bool                          _flush;
 };
 
@@ -126,7 +126,7 @@ public:
 	double get_value (void) const
 	{
 		samplepos_t when = _session.audible_sample ();
-		Glib::Threads::Mutex::Lock lm (_history_mutex);
+		PBD::Mutex::Lock lm (_history_mutex);
 		auto it = _history.lower_bound (when);
 		if (it != _history.begin ()) {
 			--it;
@@ -161,7 +161,7 @@ public:
 		if (automation_playback ()) {
 			_flush = true;
 		} else {
-			Glib::Threads::Mutex::Lock lm (_history_mutex);
+			PBD::Mutex::Lock lm (_history_mutex);
 			_history.clear ();
 		}
 	}
@@ -169,7 +169,7 @@ public:
 	void store_value (samplepos_t start, samplepos_t end)
 	{
 		double value = PlugInsertBase::PluginControl::get_value ();
-		Glib::Threads::Mutex::Lock lm (_history_mutex);
+		PBD::Mutex::Lock lm (_history_mutex);
 		if (_flush) {
 			_flush = false;
 			_history.clear ();
@@ -199,7 +199,7 @@ public:
 
 private:
 	std::map<samplepos_t, double> _history;
-	mutable Glib::Threads::Mutex  _history_mutex;
+	mutable PBD::Mutex  _history_mutex;
 	double                        _last_value;
 	bool                          _replay_param;
 	bool                          _flush;
@@ -231,7 +231,7 @@ RegionFxPlugin::~RegionFxPlugin ()
 		std::dynamic_pointer_cast<ReadOnlyControl>(i.second)->drop_references ();
 	}
 
-	Glib::Threads::Mutex::Lock lm (_control_lock);
+	PBD::Mutex::Lock lm (_control_lock);
 	for (auto const& i : _controls) {
 		std::dynamic_pointer_cast<AutomationControl>(i.second)->drop_references ();
 	}
@@ -611,7 +611,9 @@ RegionFxPlugin::truncate_automation_start (timecnt_t start)
 {
 	for (auto const& i : _controls) {
 		std::shared_ptr<AutomationControl> ac = std::dynamic_pointer_cast<AutomationControl> (i.second);
-		ac->alist ()->truncate_start (start);
+		if (ac->alist ()) {
+			ac->alist ()->truncate_start (start);
+		}
 	}
 }
 
@@ -620,7 +622,20 @@ RegionFxPlugin::truncate_automation_end (timepos_t end)
 {
 	for (auto const& i : _controls) {
 		std::shared_ptr<AutomationControl> ac = std::dynamic_pointer_cast<AutomationControl> (i.second);
-		ac->alist ()->truncate_end (end);
+		if (ac->alist ()) {
+			ac->alist ()->truncate_end (end);
+		}
+	}
+}
+
+void
+RegionFxPlugin::shift_automation (timepos_t const& time, timecnt_t const& distance)
+{
+	for (auto const& i : _controls) {
+		std::shared_ptr<AutomationControl> ac = std::dynamic_pointer_cast<AutomationControl> (i.second);
+		if (ac->alist ()) {
+			ac->alist ()->shift (time, distance);
+		}
 	}
 }
 
@@ -629,7 +644,9 @@ RegionFxPlugin::x_scale_automation (Temporal::ratio_t r)
 {
 	for (auto const& i : _controls) {
 		std::shared_ptr<AutomationControl> ac = std::dynamic_pointer_cast<AutomationControl> (i.second);
-		ac->alist ()->x_scale (r);
+		if (ac->alist ()) {
+			ac->alist ()->x_scale (r);
+		}
 	}
 }
 
@@ -1010,7 +1027,7 @@ RegionFxPlugin::configure_io (ChanCount in, ChanCount out)
 	/* configure plugins */
 	switch (_match.method) {
 		case Split:
-			/* fallthrough */
+			[[fallthrough]];
 		case Hide:
 			if (_plugins.front ()->reconfigure_io (natural_input_streams, ChanCount (), out) == false) {
 				return false;
@@ -1289,7 +1306,7 @@ RegionFxPlugin::run (BufferSet& bufs, samplepos_t start, samplepos_t end, sample
 		return true;
 	}
 
-	Glib::Threads::Mutex::Lock lp (_process_lock);
+	PBD::Mutex::Lock lp (_process_lock);
 
 	int canderef (1);
 	if (_flush.compare_exchange_strong (canderef,  0)) {
@@ -1303,7 +1320,7 @@ RegionFxPlugin::run (BufferSet& bufs, samplepos_t start, samplepos_t end, sample
 	Evoral::ControlEvent next_event (timepos_t (Temporal::AudioTime), 0.0f);
 	samplecnt_t          offset = 0;
 
-	Glib::Threads::Mutex::Lock lm (control_lock ());
+	PBD::Mutex::Lock lm (control_lock ());
 
 	if (no_split_cycle || !find_next_event (timepos_t (start), timepos_t (end), next_event)) {
 		/* no events have a time within the relevant range */
@@ -1500,7 +1517,7 @@ RegionFxPlugin::maybe_emit_changed_signals () const
 		_last_emit = when;
 	}
 
-	Glib::Threads::Mutex::Lock lp (_process_lock);
+	PBD::Mutex::Lock lp (_process_lock);
 	for (auto const& i : _controls) {
 		shared_ptr<TimedPluginControl> tpc = std::dynamic_pointer_cast<TimedPluginControl>(i.second);
 		if (tpc && tpc->automation_playback ()) {

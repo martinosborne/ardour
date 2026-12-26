@@ -24,11 +24,10 @@
 #include <string>
 #include <pthread.h>
 
-#include <glibmm/threads.h>
-
 #include "pbd/libpbd_visibility.h"
 #include "pbd/receiver.h"
 #include "pbd/ringbufferNPT.h"
+#include "pbd/rwlock.h"
 #include "pbd/signals.h"
 #include "pbd/base_ui.h"
 
@@ -60,9 +59,9 @@ public:
 
 	void register_thread (pthread_t, std::string, uint32_t num_requests);
 	bool call_slot (EventLoop::InvalidationRecord*, const std::function<void()>&);
-	Glib::Threads::RWLock& slot_invalidation_rwlock() { return request_buffer_map_lock; }
+	PBD::RWLock& slot_invalidation_rwlock() { return request_buffer_map_lock; }
 
-	Glib::Threads::RWLock request_buffer_map_lock;
+	PBD::RWLock request_buffer_map_lock;
 
 protected:
 	struct RequestBuffer : public PBD::RingBufferNPT<RequestObject> {
@@ -73,10 +72,14 @@ protected:
 	};
 	typedef typename RequestBuffer::rw_vector RequestBufferVector;
 
-#if defined(COMPILER_MINGW) && defined(__PTW32_VERSION)
+#if (defined(COMPILER_MINGW) && defined(__PTW32_VERSION)) || (defined WAF_BUILD && defined COMPILER_MSVC)
 	struct pthread_cmp
 	{
-		bool operator() (const ptw32_handle_t& thread1, const ptw32_handle_t& thread2)
+#if defined WAF_BUILD && defined COMPILER_MSVC
+		bool operator() (const pthread_t& thread1, const pthread_t& thread2) const
+#else
+		bool operator() (const ptw32_handle_t& thread1, const ptw32_handle_t& thread2) const
+#endif
 		{
 			return thread1.p < thread2.p;
 		}

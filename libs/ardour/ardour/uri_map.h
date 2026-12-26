@@ -22,7 +22,7 @@
 
 #include <map>
 
-#include <glibmm/threads.h>
+#include "pbd/mutex.h"
 
 #ifdef HAVE_LV2_1_18_6
 #include <lv2/core/lv2.h>
@@ -64,6 +64,8 @@ public:
 
 		uint32_t atom_Chunk;
 		uint32_t atom_Path;
+		uint32_t atom_String;
+		uint32_t atom_URI;
 		uint32_t atom_Sequence;
 		uint32_t atom_eventTransfer;
 		uint32_t atom_URID;
@@ -89,8 +91,11 @@ public:
 		uint32_t time_speed;
 		uint32_t time_scale;
 		uint32_t patch_Get;
+		uint32_t patch_Put;
 		uint32_t patch_Set;
+		uint32_t patch_body;
 		uint32_t patch_property;
+		uint32_t patch_subject;
 		uint32_t patch_value;
 		uint32_t state_StateChanged;
 #ifdef LV2_EXTENDED
@@ -144,7 +149,7 @@ private:
 	LV2_Feature         _urid_unmap_feature;
 	LV2_URID_Unmap      _urid_unmap_feature_data;
 
-	mutable Glib::Threads::Mutex _lock;
+	mutable PBD::Mutex _lock;
 
 	static URIMap* uri_map;
 };

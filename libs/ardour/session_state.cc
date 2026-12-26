@@ -63,10 +63,10 @@
 #include <glib.h>
 #include "pbd/gstdio_compat.h"
 #include "pbd/locale_guard.h"
+#include "pbd/localtime_r.h"
 #include "pbd/strsplit.h"
 
 #include <glibmm.h>
-#include <glibmm/threads.h>
 #include <glibmm/fileutils.h>
 
 #include <boost/algorithm/string.hpp>
@@ -80,6 +80,7 @@
 #include "pbd/debug.h"
 #include "pbd/enumwriter.h"
 #include "pbd/error.h"
+#include "pbd/no_state.h"
 #include "pbd/file_utils.h"
 #include "pbd/pathexpand.h"
 #include "pbd/pthread_utils.h"
@@ -89,6 +90,7 @@
 #include "pbd/localtime_r.h"
 #include "pbd/unwind.h"
 
+#include "ardour/analyser.h"
 #include "ardour/amp.h"
 #include "ardour/async_midi_port.h"
 #include "ardour/audio_track.h"
@@ -104,6 +106,7 @@
 #include "ardour/directory_names.h"
 #include "ardour/disk_reader.h"
 #include "ardour/filename_extensions.h"
+#include "ardour/filesystem_paths.h"
 #include "ardour/graph.h"
 #include "ardour/io_plug.h"
 #include "ardour/location.h"
@@ -114,6 +117,7 @@
 #include "ardour/midi_source.h"
 #include "ardour/midi_track.h"
 #include "ardour/mixer_scene.h"
+#include "ardour/operations.h"
 #include "ardour/playlist_factory.h"
 #include "ardour/playlist_source.h"
 #include "ardour/port.h"
@@ -314,7 +318,7 @@ Session::post_engine_init ()
 		 * and IOChange are complete.
 		 */
 		{
-			Glib::Threads::Mutex::Lock lx (AudioEngine::instance()->process_lock ());
+			PBD::Mutex::Lock lx (AudioEngine::instance()->process_lock ());
 			ProcessorChangeBlocker pcb (this);
 			std::shared_ptr<RouteList const> r = routes.reader ();
 			for (auto const& i : *r) {
@@ -329,17 +333,6 @@ Session::post_engine_init ()
 
 		Delivery::reset_panners ();
 
-		/* this will cause the CPM to instantiate any protocols that are in use
-		 * (or mandatory), which will pass it this Session, and then call
-		 * set_state() on each instantiated protocol to match stored state.
-		 */
-
-		ControlProtocolManager::instance().set_session (this);
-
-		/* This must be done after the ControlProtocolManager set_session above,
-		   as it will set states for ports which the ControlProtocolManager creates.
-		*/
-
 		// XXX set state of MIDI::Port's
 		// MidiPortManager::instance()->set_port_states (Config->midi_port_states ());
 
@@ -349,14 +342,23 @@ Session::post_engine_init ()
 
 		hookup_io ();
 
-		/* Let control protocols know that we are now all connected, so they
+		/* this will cause the CPM to instantiate any protocols that are in use
+		 * (or mandatory), which will pass it this Session, and then call
+		 *
+		 * Let control protocols know that we are now all connected, so they
 		 * could start talking to surfaces if they want to.
 		 */
 
-		ControlProtocolManager::instance().midi_connectivity_established (true);
+		ControlProtocolManager::instance().establish (*this);
+
+		/* This must be done after the ControlProtocolManager set_session above,
+		   as it will set states for ports which the ControlProtocolManager creates.
+		*/
+
+		_butler->delegate (std::bind (&Session::probe_ctrl_surfaces, this));
 
 		if (_is_new && !no_auto_connect()) {
-			Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock());
+			PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock());
 			auto_connect_master_bus ();
 		}
 
@@ -690,12 +692,34 @@ Session::remove_pending_capture_state ()
 	}
 
 	if (::g_unlink (pending_state_file_path.c_str()) != 0) {
-		error << string_compose(_("Could not remove pending capture state at path \"%1\" (%2)"),
+		error << string_compose(_("Could not remove pending state at path \"%1\" (%2)"),
 				pending_state_file_path, g_strerror (errno)) << endmsg;
 	}
 #ifndef NDEBUG
 	else {
 		cerr << "removed " << pending_state_file_path << endl;
+	}
+#endif
+
+	remove_pending_record_log ();
+}
+
+void
+Session::remove_pending_record_log ()
+{
+	std::string reclog = Glib::build_filename (session_directory().root_path(), legalize_for_path (snap_name() + recordlog_suffix));
+
+	if (!Glib::file_test (reclog, Glib::FILE_TEST_EXISTS)) {
+		return;
+	}
+
+	if (::g_unlink (reclog.c_str()) != 0) {
+		error << string_compose(_("Could not remove pending capture state at path \"%1\" (%2)"),
+				reclog, g_strerror (errno)) << endmsg;
+	}
+#ifndef NDEBUG
+	else {
+		cerr << "removed " << reclog << endl;
 	}
 #endif
 }
@@ -760,8 +784,6 @@ Session::remove_state (string snapshot_name)
 int
 Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot, bool template_only, bool for_archive, bool only_used_assets)
 {
-	DEBUG_TRACE (DEBUG::Locale, string_compose ("Session::save_state locale '%1'\n", setlocale (LC_NUMERIC, NULL)));
-
 	/* only_used_assets is only possible when archiving */
 	assert (!only_used_assets || for_archive);
 	/* template and archive are exclusive */
@@ -771,20 +793,44 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	/* pending saves are for current snapshot only */
 	assert (!pending || ((snapshot_name.empty () || snapshot_name == _current_snapshot_name) && !template_only && !for_archive));
 
+	SessionSaveDisposition sd = SaveSnapshot;
+	if (pending) {
+		sd = SavePending;
+	} else if (switch_to_snapshot) {
+		sd = SaveSnapshotAndSwitch;
+	} else if (template_only) {
+		sd = SaveTemplate;
+	} else if (for_archive) {
+		if (only_used_assets) {
+			sd = ArchiveOnlyUsedAssets;
+		} else {
+			sd = ArchiveWithAllSources;
+		}
+	}
+	return save_state_full (snapshot_name, sd);
+
+}
+
+int
+Session::save_state_full (std::string snapshot_name, SessionSaveDisposition ssd)
+{
+	DEBUG_TRACE (DEBUG::Locale, string_compose ("Session::save_state locale '%1'\n", setlocale (LC_NUMERIC, NULL)));
 	XMLTree tree;
 	std::string xml_path(_session_dir->root_path());
 
-	if (!pending) {
+	if (ssd != SavePending) {
 		/* Prevent destructive edits after explicit save or snapshot changes.
 		 * Otherwise this one can delete sources used by other snapshot
 		 */
 		reset_last_capture_sources ();
 	}
 
+	const bool for_archive = ssd == ArchiveOnlyUsedAssets || ssd == ArchiveWithAllSources;
+
 	/* prevent concurrent saves from different threads */
 
-	Glib::Threads::Mutex::Lock lm (save_state_lock);
-	Glib::Threads::Mutex::Lock lx (save_source_lock, Glib::Threads::NOT_LOCK);
+	PBD::Mutex::Lock lm (save_state_lock);
+	PBD::Mutex::Lock lx (save_source_lock, PBD::Mutex::NotLock);
 	if (!for_archive) {
 		lx.acquire ();
 	}
@@ -795,24 +841,23 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 
 	if (_suspend_save.load ()) {
 		/* StateProtector cannot be used for templates or save-as */
-		assert (!template_only && !switch_to_snapshot && !for_archive && (snapshot_name.empty () || snapshot_name == _current_snapshot_name));
-		if (pending) {
+		if (ssd == SavePending) {
 			_save_queued_pending = true;
 		} else {
 			_save_queued = true;
 		}
 		return 1;
 	}
-	if (pending) {
+	if (ssd == SavePending) {
 		_save_queued_pending = false;
 	} else {
 		_save_queued = false;
 	}
 
 	snapshot_t fork_state = NormalSave;
-	if (!snapshot_name.empty() && snapshot_name != _current_snapshot_name && !template_only && !pending && !for_archive) {
+	if (!snapshot_name.empty() && snapshot_name != _current_snapshot_name && (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch)) {
 		/* snapshot, close midi */
-		fork_state = switch_to_snapshot ? SwitchToSnapshot : SnapshotKeep;
+		fork_state = ssd == SaveSnapshotAndSwitch ? SwitchToSnapshot : SnapshotKeep;
 	}
 
 #ifndef NDEBUG
@@ -836,26 +881,33 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	SessionSaveUnderway (); /* EMIT SIGNAL */
 
 	bool mark_as_clean = true;
-	if (!snapshot_name.empty() && !switch_to_snapshot) {
+	if (!snapshot_name.empty() && ssd != SaveSnapshotAndSwitch) {
 		mark_as_clean = false;
 	}
 
-	if (template_only) {
+	if (ssd == SaveTemplate || ssd == SaveAsSession) {
 		mark_as_clean = false;
-		tree.set_root (&get_template());
+
+		/* if we don't disable rec-enable, diskstreams
+		 * will believe they need to store their capture
+		 * sources in their state node.
+		 */
+		disable_record (false);
+
+		tree.set_root (&state (ssd, NormalSave));
 	} else {
-		tree.set_root (&state (false, fork_state, for_archive, only_used_assets));
+		tree.set_root (&state (ssd, fork_state));
 	}
 
 	if (snapshot_name.empty()) {
 		snapshot_name = _current_snapshot_name;
-	} else if (switch_to_snapshot) {
+	} else if (ssd == SaveSnapshotAndSwitch) {
 		set_snapshot_name (snapshot_name);
 	}
 
 	assert (!snapshot_name.empty());
 
-	if (!pending) {
+	if (ssd != SavePending) {
 
 		/* proper save: use statefile_suffix (.ardour in English) */
 
@@ -904,7 +956,7 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 
 	//Mixbus auto-backup mechanism
 	if(Profile->get_mixbus()) {
-		if (pending) {  //"pending" save means it's a backup, or some other non-user-initiated save;  a good time to make a backup
+		if (ssd == SavePending) {  //"pending" save means it's a backup, or some other non-user-initiated save;  a good time to make a backup
 			// make a serialized safety backup
 			// (will make one periodically but only one per hour is left on disk)
 			// these backup files go into a separated folder
@@ -927,8 +979,7 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 		}
 	}
 
-	if (!pending && !for_archive) {
-
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
 		save_history (snapshot_name);
 
 		if (mark_as_clean) {
@@ -947,26 +998,225 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	}
 #endif
 
-	if (!pending && !for_archive && ! template_only) {
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
 		remove_pending_capture_state ();
+	}
+
+	if (ssd == SavePending) {
+		/* new pending state includes recorded regions. */
+		remove_pending_record_log ();
+	}
+
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
+		save_misc_port_state ();
 	}
 
 	return 0;
 }
 
 int
-Session::restore_state (string snapshot_name)
+Session::recover_recordings (string const& recinfo)
 {
-	try {
-		if (load_state (snapshot_name) == 0) {
-			set_state (*state_tree->root(), Stateful::loading_state_version);
+	/* per track there can
+	 * - N files (one for each channel)
+	 * - M regions (looping, manually rec[dis]-arm)
+	 */
+
+	std::map<PBD::ID, std::set<std::string>>   files;
+	std::map<PBD::ID, std::vector<RecordInfo>> captures;
+
+	/* see Editor::recording_started for format */
+	auto ss = std::stringstream (recinfo);
+	for (std::string line; std::getline (ss, line, '\n');) {
+		RecordInfo ri;
+		std::size_t off = 0;
+		std::size_t pos;
+		PBD::ID id (stoll(line, &pos));
+		off += pos + 1;
+		ri.start = stoll(line.substr(off), &pos);
+		off += pos + 1;
+		ri.samples = stoll(line.substr(off), &pos);
+		off += pos + 1;
+
+#ifndef NDEBUG
+		cout << string_compose ("Recover Recording for %1 at %2 (len %3)\n", id, ri.start, ri.samples);
+#endif
+
+		while (off < line.size ()) {
+			size_t len = stoll(line.substr(off), &pos);
+			off += pos;
+			assert (line.substr(off, 1) == ":");
+			++off;
+			std::string path (line, off, len);
+			files[id].insert (path);
+#ifndef NDEBUG
+			cout << string_compose (" * '%1'\n", path);
+#endif
+			off += len + 1;
 		}
-	} catch (...) {
-		// SessionException
-		// unknown_enumeration
+
+		if (!files[id].empty ()) {
+			captures[id].push_back (ri);
+		}
+	}
+
+	if (files.empty () || captures.empty ()) {
+		assert (0);
 		return -1;
 	}
 
+	BootMessage (_("Recovering Recordings"));
+
+	begin_reversible_command (Operations::capture);
+
+	std::string pending_state_file_path = Glib::build_filename (_session_dir->root_path(), legalize_for_path (_current_snapshot_name + pending_suffix));
+
+	time_t    xnow;
+	struct tm now;
+	GStatBuf  gsb;
+	if (0 == g_stat (pending_state_file_path.c_str(), &gsb)) {
+		xnow = gsb.st_mtime;
+	} else {
+		time (&xnow);
+	}
+
+	localtime_r (&xnow, &now);
+
+	for (auto const& [id, paths] : files) {
+		std::shared_ptr<Route> route = route_by_id (id);
+		std::shared_ptr<Track> track = std::dynamic_pointer_cast<Track> (route);
+		if (!track) {
+			error << _("Failed to find track to recover recording.") << endmsg;
+			continue;
+		}
+
+		SourceList srcs;
+		try {
+			for (auto const& fn : paths) {
+				std::shared_ptr<Source> src (SourceFactory::createForRecovery (DataType::AUDIO, *this, fn));
+				std::shared_ptr<AudioFileSource> afs = std::dynamic_pointer_cast<AudioFileSource> (src);
+				afs->update_header (captures[id].front ().start, now, xnow);
+				afs->set_captured_for (track->name ());
+				afs->mark_immutable ();
+				afs->mark_nonremovable ();
+				afs->close();
+				Analyser::queue_source_for_analysis (src, false);
+				srcs.push_back (src);
+				info << string_compose ("Recovering recording from file '%1'", fn) << endmsg;
+				/* copying data to new files may take time, short of a progress report, kick the GUI */
+				GUIIdle ();
+			}
+		} catch (...) {
+			error << "Failed to create source for recovery.\n";
+			continue;
+		}
+
+		assert (!srcs.empty ());
+		assert (captures.find (id) != captures.end());
+		assert (!captures.at(id).empty ());
+
+		std::shared_ptr<AudioFileSource> afs = std::dynamic_pointer_cast<AudioFileSource> (srcs.front());
+
+		std::vector<RecordInfo> ci;
+		if (captures[id].size () == 1) {
+			ci.push_back (RecordInfo (captures[id].front ().start, afs->length().samples ()));
+		} else {
+			samplepos_t start    = 0;
+			samplecnt_t captured = 0;
+			bool        pending = false;
+			for (auto const& ri : captures[id]) {
+				if (ri.samples == 0) {
+					pending = true;
+					start = ri.start;
+				} else {
+					pending = false;
+					ci.push_back (RecordInfo (ri.start, ri.samples));
+					captured += ri.samples;
+				}
+			}
+			if (pending) {
+				ci.push_back (RecordInfo (start, afs->length().samples () - captured));
+			}
+		}
+
+		/* compare to Track::use_captured_sources */
+
+		/* create whole file region */
+		std::shared_ptr<AudioRegion> region;
+		try {
+			RecordMode rmode   = config.get_record_mode ();
+			RecordInfo ri      = captures[id].front ();
+			string region_name = region_name_from_path (afs->name(), true);
+
+			PropertyList plist;
+
+			plist.add (Properties::start, timecnt_t (0, timepos_t (Temporal::AudioTime)));
+			plist.add (Properties::length, afs->length());
+			plist.add (Properties::name, region_name);
+			plist.add (Properties::opaque, rmode != RecSoundOnSound);
+			std::shared_ptr<Region> rx (RegionFactory::create (srcs, plist));
+			rx->set_automatic (true);
+			rx->set_whole_file (true);
+
+			const timepos_t np (ri.start);
+			rx->set_tempo (Temporal::TempoMap::use()->tempo_at (np));
+			rx->set_meter (Temporal::TempoMap::use()->meter_at (np));
+
+			region = std::dynamic_pointer_cast<AudioRegion> (rx);
+			region->special_set_position (np);
+		} catch (failed_constructor& err) {
+			error << string_compose(_("%1: could not create region for recovered audio file"), afs->name ()) << endmsg;
+		}
+
+		/* now add region to playlist */
+
+		std::shared_ptr<Playlist> playlist = track->playlist();
+		playlist->clear_changes ();
+		playlist->freeze ();
+
+		int               cnt             = 0;
+		samplecnt_t       buffer_position = 0;
+		samplecnt_t const preroll_off     = preroll_record_trim_len ();
+
+		for (auto const& i : ci) {
+			samplecnt_t len = std::min(afs->length().samples () - buffer_position, i.samples);
+			if (len < 1) {
+				break;
+			}
+
+			PropertyList plist = region->derive_properties ();
+			plist.remove (Properties::start);
+			plist.remove (Properties::length);
+			plist.add (Properties::start, timecnt_t (buffer_position, timepos_t::zero (false)));
+			plist.add (Properties::length, timecnt_t (len, timepos_t::zero (false)));
+
+			std::shared_ptr<Region> copy (RegionFactory::create (region, plist));
+			copy->set_region_group (Region::get_retained_group_id(cnt++)); // XXX < is this correct?
+
+			if (preroll_off > 0) {
+				/* This doesn't do anything, yet. preroll_off isn't saved for recovery */
+				copy->trim_front (timepos_t (buffer_position + preroll_off));
+			}
+
+			const timepos_t p (i.start + preroll_off);
+			copy->set_tempo (Temporal::TempoMap::use()->tempo_at (p));
+			copy->set_meter (Temporal::TempoMap::use()->meter_at (p));
+
+			playlist->add_region (copy, timepos_t (i.start));
+			playlist->set_layer (copy, DBL_MAX);
+
+			buffer_position += len;
+		}
+		playlist->thaw ();
+		add_command (new StatefulDiffCommand (playlist));
+	}
+
+	commit_reversible_command ();
+	/* increase take name */
+	if (config.get_track_name_take () && !config.get_take_name ().empty()) {
+		string newname = config.get_take_name();
+		config.set_take_name(bump_name_number (newname));
+	}
 	return 0;
 }
 
@@ -975,6 +1225,7 @@ Session::load_state (string snapshot_name, bool from_template)
 {
 	delete state_tree;
 	state_tree = 0;
+	_record_recover_log.clear ();
 
 	bool state_was_pending = false;
 
@@ -1072,6 +1323,15 @@ Session::load_state (string snapshot_name, bool from_template)
 		}
 	}
 
+	if (state_was_pending) {
+		std::string reclog = Glib::build_filename (session_directory().root_path(), legalize_for_path (snap_name() + recordlog_suffix));
+		if (Glib::file_test (reclog, Glib::FILE_TEST_IS_REGULAR)) {
+			try {
+				_record_recover_log = Glib::file_get_contents (reclog);
+			} catch (...) { }
+		}
+	}
+
 	save_snapshot_name (snapshot_name);
 
 	return 0;
@@ -1095,20 +1355,68 @@ Session::get_state () const
 {
 	/* this is not directly called, but required by PBD::Stateful */
 	assert (0);
-	return state (false, NormalSave);
+	return state (SaveSnapshot, NormalSave);
 }
 
-XMLNode&
-Session::get_template ()
+bool
+Session::load_misc_port_state ()
 {
-	/* if we don't disable rec-enable, diskstreams
-	   will believe they need to store their capture
-	   sources in their state node.
-	*/
+	const std::string rcfile = Glib::build_filename (user_config_directory(), "session_port.rc");
 
-	disable_record (false);
+	if (!Glib::file_test (rcfile, Glib::FILE_TEST_EXISTS)) {
+		return false;
+	}
 
-	return state (true, NormalSave);
+	XMLTree tree;
+	if (!tree.read (rcfile)) {
+		return false;
+	}
+
+	if (tree.root()->name() != X_("SessionPorts")) {
+		return false;
+	}
+
+	delete _misc_port_state;
+	_misc_port_state = new XMLNode (*tree.root());
+
+	return true;
+}
+
+bool
+Session::save_misc_port_state () const
+{
+	const std::string rcfile = Glib::build_filename (user_config_directory(), "session_port.rc");
+	XMLTree tree;
+	XMLNode* root = _misc_port_state ? _misc_port_state : new XMLNode(X_("SessionPorts"));
+
+	if (_click_io) {
+		root->remove_nodes ("Click");
+		XMLNode* node = root->add_child ("Click");
+		node->add_child_nocopy (_click_io->get_state ());
+		node->add_child_nocopy (_click_gain->get_state ());
+	}
+
+	if (auditioner) {
+		auditioner->update_misc_port_state (*root);
+	}
+
+	if (_ltc_output_port) {
+		root->remove_nodes ("LTC");
+		XMLNode* node = root->add_child ("LTC");
+		node->add_child_nocopy (_ltc_output_port->get_state ());
+	}
+
+	tree.set_root (root);
+	bool ok = tree.write (rcfile.c_str());
+
+	if (!ok) {
+		error << string_compose (_("port connections could not be saved to %1"), rcfile) << endmsg;
+	}
+
+	/* retain _misc_port_state */
+	tree.set_root (0);
+
+	return ok;
 }
 
 typedef std::set<std::shared_ptr<Source> > SourceSet;
@@ -1116,6 +1424,14 @@ typedef std::set<std::shared_ptr<Source> > SourceSet;
 bool
 Session::export_route_state (std::shared_ptr<RouteList> rl, const string& path, bool with_sources)
 {
+	if (actively_recording ()) {
+		/* on windows soruce files are closed for copy, and there may or may not
+		 * be the occassional Process Lock for plugin state save.
+		 */
+		error << _("Cannot export state while recording") << endmsg;
+		return false;
+	}
+
 	if (Glib::file_test (path, Glib::FILE_TEST_EXISTS))  {
 		remove_directory (path);
 	}
@@ -1170,10 +1486,19 @@ Session::export_route_state (std::shared_ptr<RouteList> rl, const string& path, 
 		 */
 		child = node->add_child ("Playlists"); // SessionPlaylists::add_state
 		for (PlaylistSet::const_iterator i = playlists.begin(); i != playlists.end(); ++i) {
-			child->add_child_nocopy ((*i)->get_state ());
+
+			try {
+				child->add_child_nocopy ((*i)->get_state ());
+			} catch (no_state const & ns) {
+				continue;
+			}
+
 			std::shared_ptr<RegionList> prl = (*i)->region_list ();
-			for (RegionList::const_iterator s = prl->begin(); s != prl->end(); ++s) {
-				const Region::SourceList& sl = (*s)->sources ();
+			for (auto const & r : *prl) {
+				if (r->transient()) {
+					continue;
+				}
+				const Region::SourceList& sl = r->sources ();
 				for (Region::SourceList::const_iterator sli = sl.begin(); sli != sl.end(); ++sli) {
 					sources.insert (*sli);
 				}
@@ -1182,6 +1507,9 @@ Session::export_route_state (std::shared_ptr<RouteList> rl, const string& path, 
 
 		child = node->add_child ("Sources");
 		for (SourceSet::const_iterator i = sources.begin(); i != sources.end(); ++i) {
+			if ((*i)->transient()) {
+				continue;
+			}
 			child->add_child_nocopy ((*i)->get_state ());
 			std::shared_ptr<FileSource> fs = std::dynamic_pointer_cast<FileSource> (*i);
 			if (fs) {
@@ -1293,7 +1621,7 @@ Session::import_route_state (const string& path, std::map<PBD::ID, PBD::ID> cons
 	 */
 	XMLTree tree;
 	if (!tree.read (path)) {
-		error << string_compose (_("Could not understand state file \"%1\""),_path) << endmsg;
+		error << string_compose (_("Could not understand state file \"%1\""), path) << endmsg;
 		return -1;
 	}
 	if (tree.root()->name() != X_("RouteState") && tree.root()->name() != X_("Session")) { // XXX
@@ -1356,7 +1684,7 @@ Session::import_route_state (const string& path, std::map<PBD::ID, PBD::ID> cons
 		for (auto const rxml : xroutes->children()) {
 
 			if (progress) {
-				progress->set_progress (completed++ / (float)required_tasks);
+				progress->set_progress (completed / (float)required_tasks);
 				if (progress->cancelled ()) {
 					break;
 				}
@@ -1375,6 +1703,13 @@ Session::import_route_state (const string& path, std::map<PBD::ID, PBD::ID> cons
 					continue;
 				}
 
+				if (progress) {
+					progress->set_progress (completed++ / (float)required_tasks);
+					if (progress->cancelled ()) {
+						break;
+					}
+				}
+
 				XMLNode* pnode = rxml->child (PresentationInfo::state_node_name.c_str ());
 				PresentationInfo pi (PresentationInfo::Flag (0));
 				pi.set_state (*pnode, version);
@@ -1388,9 +1723,10 @@ Session::import_route_state (const string& path, std::map<PBD::ID, PBD::ID> cons
 				static const int special_pi = PresentationInfo::Mixbus | PresentationInfo::VBMAny;
 #endif
 
-				/* special case, new track from special routes */
+				/* special case, new bus from special routes */
 				if (!r && 0 != (pi.flags () & special_pi)) {
-					auto rl = new_audio_track (1, 2, 0, 1, "", PresentationInfo::max_order, Normal, true, false);
+					auto rl = new_audio_route (2, 2, 0, 1, "", PresentationInfo::AudioBus, PresentationInfo::max_order);
+
 					assert (rl.size () < 2);
 					if (rl.size () > 0) {
 						r = rl.front ();
@@ -1399,7 +1735,9 @@ Session::import_route_state (const string& path, std::map<PBD::ID, PBD::ID> cons
 				}
 
 				if (r) {
-					r->import_state (*rxml, from_this_session);
+					PBD::ID id;
+					rxml->get_property ("id", id);
+					r->import_state (*rxml, from_this_session && id == r->id());
 				} else if (allow_import_route_state (*rxml, version)) {
 					/* invalid ID (e.g. 0, -1 (int64_t max) -> new track */
 					if (pi.flags () & special_pi) {
@@ -1508,10 +1846,14 @@ struct route_id_compare {
 } // anon namespace
 
 XMLNode&
-Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, bool only_used_assets) const
+Session::state (SessionSaveDisposition ssd, snapshot_t snapshot_type) const
 {
+	bool for_archive      = ssd == ArchiveOnlyUsedAssets || ssd == ArchiveWithAllSources;
+	bool only_used_assets = ssd == ArchiveOnlyUsedAssets;
+	bool save_template    = ssd == SaveAsSession || ssd == SaveTemplate;
+
 	LocaleGuard lg;
-	XMLNode* node = new XMLNode("Session");
+	XMLNode* node = new XMLNode (X_("Session"));
 	XMLNode* child;
 
 	PBD::Unwinder<bool> uw (Automatable::skip_saving_automation, save_template);
@@ -1524,13 +1866,16 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	modified_with = string_compose ("%1 %2", PROGRAM_NAME, revision);
 	child->set_property("modified-with", modified_with);
 
-	/* store configuration settings */
+	if (ssd != SaveTemplate) {
+		node->set_property ("sample-rate", _base_sample_rate);
+		node->set_property ("name", _name);
+	}
 
+	/* store configuration settings */
 	if (!save_template) {
 
 		node->set_property ("uuid", _uuid.to_s());
-		node->set_property ("name", _name);
-		node->set_property ("sample-rate", _base_sample_rate);
+		node->set_property ("session-range-is-free", _session_range_is_free);
 
 		if (!_engine_state) {
 			_engine_state = new XMLNode (X_("EngineState"));
@@ -1591,7 +1936,6 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 			child = node->add_child ("Path");
 			child->add_content (p);
 		}
-		node->set_property ("session-range-is-free", _session_range_is_free);
 	}
 
 	/* save the ID counter */
@@ -1635,7 +1979,7 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	child = node->add_child ("Sources");
 
 	if (!save_template) {
-		Glib::Threads::Mutex::Lock sl (source_lock);
+		PBD::Mutex::Lock sl (source_lock);
 
 		set<std::shared_ptr<Source> > sources_used_by_this_snapshot;
 
@@ -1643,7 +1987,11 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 			collect_sources_of_this_snapshot (sources_used_by_this_snapshot, false);
 		}
 
-		for (SourceMap::const_iterator siter = sources.begin(); siter != sources.end(); ++siter) {
+		for (auto const & [id,src] : sources) {
+
+			if (src->transient()) {
+				continue;
+			}
 
 			/* Don't save information about non-file Sources, or
 			 * about file sources that are empty
@@ -1651,7 +1999,7 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 			 */
 			std::shared_ptr<FileSource> fs;
 
-			if ((fs = std::dynamic_pointer_cast<FileSource> (siter->second)) == 0) {
+			if ((fs = std::dynamic_pointer_cast<FileSource> (src)) == 0) {
 				continue;
 			}
 
@@ -1680,12 +2028,12 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 				   2022) we use const_cast.
 				*/
 
-				if (const_cast<Session*>(this)->maybe_copy_midifile (snapshot_type, siter->second, child)) {
+				if (const_cast<Session*>(this)->maybe_copy_midifile (snapshot_type, src, child)) {
 					continue; /* state already added to child */
 				}
 			}
 
-			child->add_child_nocopy (siter->second->get_state());
+			child->add_child_nocopy (src->get_state());
 		}
 	}
 
@@ -1694,12 +2042,16 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	child = node->add_child ("Regions");
 
 	if (!save_template) {
-		Glib::Threads::Mutex::Lock rl (region_lock);
+		PBD::Mutex::Lock rl (region_lock);
 
 		if (!only_used_assets) {
 			const RegionFactory::RegionMap& region_map (RegionFactory::all_regions());
-			for (RegionFactory::RegionMap::const_iterator i = region_map.begin(); i != region_map.end(); ++i) {
-				std::shared_ptr<Region> r = i->second;
+			for (auto const & [id,r] : region_map) {
+
+				if (r->transient()) {
+					continue;
+				}
+
 				/* regions must have sources */
 				assert (r->sources().size() > 0 && r->master_sources().size() > 0);
 				/* only store regions not attached to playlists */
@@ -1722,7 +2074,10 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 			std::set<std::shared_ptr<Region>> tr;
 			{
 				std::shared_ptr<RouteList const> rl = routes.reader();
-				for (auto const& r : *rl) {
+				for (auto const & r : *rl) {
+					if (r->is_transient()) {
+						continue;
+					}
 					std::shared_ptr<TriggerBox> tb = r->triggerbox ();
 					if (tb) {
 						tb->used_regions (tr);
@@ -1732,8 +2087,11 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 
 			auto const& used_pl (_playlists->get_used ());
 			const RegionFactory::RegionMap& region_map (RegionFactory::all_regions());
-			for (RegionFactory::RegionMap::const_iterator i = region_map.begin(); i != region_map.end(); ++i) {
-				std::shared_ptr<Region> r = i->second;
+			for (auto const & [id,r] : region_map) {
+
+				if (r->transient()) {
+					continue;
+				}
 
 				if (tr.find (r) != tr.end()) {
 					child->add_child_nocopy (r->get_state ());
@@ -1839,12 +2197,17 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 		RouteList xml_node_order (*r);
 		xml_node_order.sort (cmp);
 
-		for (RouteList::const_iterator i = xml_node_order.begin(); i != xml_node_order.end(); ++i) {
-			if (!(*i)->is_auditioner()) {
+		for (auto const & r : xml_node_order) {
+
+			if (r->is_transient()) {
+				continue;
+			}
+
+			if (!r->is_auditioner()) {
 				if (save_template) {
-					child->add_child_nocopy ((*i)->get_template());
+					child->add_child_nocopy (r->get_template());
 				} else {
-					child->add_child_nocopy ((*i)->get_state());
+					child->add_child_nocopy (r->get_state());
 				}
 			}
 		}
@@ -1857,12 +2220,6 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 		child->add_child_nocopy (rg->get_state());
 	}
 
-	if (_click_io) {
-		XMLNode* gain_child = node->add_child ("Click");
-		gain_child->add_child_nocopy (_click_io->get_state ());
-		gain_child->add_child_nocopy (_click_gain->get_state ());
-	}
-
 	node->add_child_nocopy (_speakers->get_state());
 	node->add_child_nocopy (TempoMap::fetch()->get_state());
 	node->add_child_nocopy (get_control_protocol_state());
@@ -1872,7 +2229,7 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lm (lua_lock);
+		PBD::Mutex::Lock lm (lua_lock);
 		std::string saved;
 		{
 			luabridge::LuaRef savedstate ((*_lua_save)());
@@ -1892,7 +2249,7 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	}
 
 	{
-		Glib::Threads::RWLock::ReaderLock lm (_mixer_scenes_lock);
+		PBD::RWLock::ReaderLock lm (_mixer_scenes_lock);
 		uint64_t idx = 0;
 		uint64_t last = 0;
 		for (auto const& i : _mixer_scenes) {
@@ -2378,14 +2735,18 @@ Session::set_state (const XMLNode& node, int version)
 		}
 	}
 
-	if ((child = find_named_node (node, "Click")) == 0) {
+#if 0
+	if (_misc_port_state)  {
+		/* already done in Session::immediately_post_engine */
+	} else if ((child = find_named_node (node, "Click")) == 0) {
 		warning << _("Session: XML state has no 'Click' section") << endmsg;
 	} else if (_click_io) {
 		setup_click_state (&node);
 	}
+#endif
 
 	if ((child = find_named_node (node, ControlProtocolManager::state_node_name)) != 0) {
-		ControlProtocolManager::instance().set_state (*child, 1 /* here: session-specific state */);
+		ControlProtocolManager::instance().set_state (*child, version);
 	}
 
 	if ((child = find_named_node (node, "Script"))) {
@@ -2394,7 +2755,7 @@ Session::set_state (const XMLNode& node, int version)
 			gsize size;
 			guchar* buf = g_base64_decode ((*n)->content ().c_str (), &size);
 			try {
-				Glib::Threads::Mutex::Lock lm (lua_lock);
+				PBD::Mutex::Lock lm (lua_lock);
 				(*_lua_load)(std::string ((const char*)buf, size));
 			} catch (luabridge::LuaException const& e) {
 #ifndef NDEBUG
@@ -2407,7 +2768,7 @@ Session::set_state (const XMLNode& node, int version)
 	}
 
 	if ((child = find_named_node (node, "MixerScenes"))) {
-		Glib::Threads::RWLock::WriterLock lm (_mixer_scenes_lock);
+		PBD::RWLock::WriterLock lm (_mixer_scenes_lock);
 		uint64_t n_scenes = 0;
 		child->get_property("n_scenes", n_scenes);
 		_mixer_scenes.resize (n_scenes);
@@ -2432,7 +2793,7 @@ Session::set_state (const XMLNode& node, int version)
 				/* TODO Unknown I/O Plugin, retain state */
 			}
 		}
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock ());
 		for (auto const& i : *iopl) {
 			i->ensure_io ();
 		}
@@ -2440,6 +2801,16 @@ Session::set_state (const XMLNode& node, int version)
 
 	if ((child = find_named_node (node, X_("Selection")))) {
 		_selection->set_state (*child, version);
+	}
+
+	/* recover recordings */
+	if (!_record_recover_log.empty ()) {
+		try {
+			recover_recordings (_record_recover_log);
+		} catch (...) {
+			error << _("Session: failed to recover recordings.") << endmsg;
+		}
+		_record_recover_log.clear ();
 	}
 
 	update_route_record_state ();
@@ -2457,6 +2828,7 @@ Session::set_state (const XMLNode& node, int version)
 out:
 	delete state_tree;
 	state_tree = 0;
+	_record_recover_log.clear ();
 	return ret;
 }
 
@@ -3019,7 +3391,7 @@ Session::get_sources_as_xml ()
 
 {
 	XMLNode* node = new XMLNode (X_("Sources"));
-	Glib::Threads::Mutex::Lock lm (source_lock);
+	PBD::Mutex::Lock lm (source_lock);
 
 	for (SourceMap::const_iterator i = sources.begin(); i != sources.end(); ++i) {
 		node->add_child_nocopy (i->second->get_state());
@@ -3141,7 +3513,7 @@ retry:
 
 				case 3:
 					no_questions_about_missing_files = true;
-					/* fallthrough */
+					[[fallthrough]];
 
 				case -1:
 				default:
@@ -3259,7 +3631,7 @@ Session::save_template (const string& template_name, const string& description, 
 	XMLNode* root;
 	{
 		PBD::Unwinder<std::string> uw (_template_state_dir, template_dir_path);
-		root = &get_template ();
+		root = &state (SaveTemplate, NormalSave);
 	}
 
 	root->remove_nodes_and_delete (X_("description"));
@@ -3289,7 +3661,7 @@ Session::refresh_disk_space ()
 {
 #if __APPLE__ || __FreeBSD__ || __NetBSD__ || (HAVE_SYS_VFS_H && HAVE_SYS_STATVFS_H)
 
-	Glib::Threads::Mutex::Lock lm (space_lock);
+	PBD::Mutex::Lock lm (space_lock);
 
 	/* get freespace on every FS that is part of the session path */
 
@@ -3687,7 +4059,7 @@ Session::route_group_by_name (string name)
 			return rg;
 		}
 	}
-	return 0;
+	return std::shared_ptr<RouteGroup> ();
 }
 
 static bool
@@ -3914,7 +4286,7 @@ Session::can_cleanup_peakfiles () const
 int
 Session::cleanup_peakfiles ()
 {
-	Glib::Threads::Mutex::Lock lm (peak_cleanup_lock, Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock lm (peak_cleanup_lock, PBD::Mutex::TryLock);
 	if (!lm.locked()) {
 		return -1;
 	}
@@ -3958,7 +4330,7 @@ void
 Session::close_all_sources ()
 {
 	/* this is mainly useful on Windows, sources are re-opened when needed */
-	Glib::Threads::Mutex::Lock lm (source_lock);
+	PBD::Mutex::Lock lm (source_lock);
 	for (auto const& s : sources) {
 		std::shared_ptr<FileSource> fs = std::dynamic_pointer_cast<FileSource> (s.second);
 		if (fs) {
@@ -3970,6 +4342,11 @@ Session::close_all_sources ()
 int
 Session::cleanup_sources (CleanupReport& rep)
 {
+	if (actively_recording ()) {
+		error << _("Cannot clean up session while recording") << endmsg;
+		return -1;
+	}
+
 	// FIXME: needs adaptation to midi
 
 	std::set<std::shared_ptr<Source> > dead_sources;
@@ -3988,7 +4365,7 @@ Session::cleanup_sources (CleanupReport& rep)
 
 	_state_of_the_state = StateOfTheState (_state_of_the_state | InCleanup);
 
-	Glib::Threads::Mutex::Lock ls (source_lock, Glib::Threads::NOT_LOCK);
+	PBD::Mutex::Lock ls (source_lock, PBD::Mutex::NotLock);
 
 	/* this is mostly for windows which doesn't allow file
 	 * renaming if the file is in use. But we don't special
@@ -4367,14 +4744,14 @@ Session::add_controllable (std::shared_ptr<Controllable> c)
 	   as part of the session.
 	*/
 
-	Glib::Threads::Mutex::Lock lm (controllables_lock);
+	PBD::Mutex::Lock lm (controllables_lock);
 	controllables.insert (c);
 }
 
 std::shared_ptr<Controllable>
 Session::controllable_by_id (const PBD::ID& id)
 {
-	Glib::Threads::Mutex::Lock lm (controllables_lock);
+	PBD::Mutex::Lock lm (controllables_lock);
 
 	for (Controllables::iterator i = controllables.begin(); i != controllables.end(); ++i) {
 		if ((*i)->id() == id) {
@@ -4500,21 +4877,37 @@ Session::restore_history (string snapshot_name)
 			XMLNode *t = *it;
 
 			std::string name;
+			std::string timestamp;
+
 			int64_t tv_sec;
 			int64_t tv_usec;
+			Glib::DateTime dt;
 
-			if (!t->get_property ("name", name) || !t->get_property ("tv-sec", tv_sec) ||
-			    !t->get_property ("tv-usec", tv_usec)) {
+			if (!t->get_property ("name", name)) {
+				continue;
+			}
+
+			/* new since 9.3 timestamp */
+			if (t->get_property ("timestamp", timestamp)) {
+#if 0 // glibmm >= 2.62
+				dt = Glib::DateTime::create_from_iso8601 (timestamp);
+#else
+				dt = Glib::DateTime (g_date_time_new_from_iso8601 (timestamp.c_str(), NULL));
+#endif
+			} else if (t->get_property ("tv-sec", tv_sec) && t->get_property ("tv-usec", tv_usec)) {
+#if 0 // glibmm >= 2.80
+				dt.create_from_utc_usec (tv_sec * 1e6 + tv_usec);
+#else
+				dt = Glib::DateTime::create_now_local (tv_sec);
+				dt.add_seconds (tv_usec / 1e6);
+#endif
+			} else {
 				continue;
 			}
 
 			UndoTransaction* ut = new UndoTransaction ();
 			ut->set_name (name);
-
-			struct timeval tv;
-			tv.tv_sec = tv_sec;
-			tv.tv_usec = tv_usec;
-			ut->set_timestamp(tv);
+			ut->set_timestamp (dt);
 
 			for (XMLNodeConstIterator child_it  = t->children().begin();
 			     child_it != t->children().end(); child_it++)
@@ -4735,7 +5128,7 @@ Session::config_changed (std::string p, bool ours)
 #ifndef HAVE_RF64_RIFF
 		switch (config.get_native_file_header_format ()) {
 			case MBWF:
-				/* fallthrough */
+				[[fallthrough]];
 			case RF64_WAV:
 				config.set_native_file_header_format (RF64);
 				return;
@@ -4788,8 +5181,6 @@ Session::config_changed (std::string p, bool ours)
 		_solo_cut_control->Changed (true, Controllable::NoGroup);
 	} else if (p == "timecode-offset" || p == "timecode-offset-negative") {
 		last_timecode_valid = false;
-	} else if (p == "ltc-sink-port") {
-		reconnect_ltc_output ();
 	} else if (p == "timecode-generator-offset") {
 		ltc_tx_parse_offset();
 	} else if (p == "auto-return-target-list") {
@@ -4891,7 +5282,7 @@ Session::setup_midi_machine_control ()
 	std::shared_ptr<AsyncMIDIPort> async_in = std::dynamic_pointer_cast<AsyncMIDIPort> (_midi_ports->mmc_input_port());
 	std::shared_ptr<AsyncMIDIPort> async_out = std::dynamic_pointer_cast<AsyncMIDIPort> (_midi_ports->mmc_output_port());
 
-	if (!async_out || !async_out) {
+	if (!async_in || !async_out) {
 		return;
 	}
 
@@ -4973,7 +5364,7 @@ Session::rename (const std::string& new_name)
 		error << _("Cannot rename read-only session.") << endmsg;
 		return 0; // don't show "messed up" warning
 	}
-	if (record_status() == Recording) {
+	if (actively_recording ()) {
 		error << _("Cannot rename session while recording") << endmsg;
 		return 0; // don't show "messed up" warning
 	}
@@ -5337,7 +5728,7 @@ Session::bring_all_sources_into_session (std::function<void(uint32_t,uint32_t,st
 
 	{
 
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 
 		for (SourceMap::const_iterator i = sources.begin(); i != sources.end(); ++i) {
 			std::shared_ptr<FileSource> fs = std::dynamic_pointer_cast<FileSource> (i->second);
@@ -5784,7 +6175,7 @@ Session::save_as (SaveAs& saveas)
 
 			{
 				PBD::Unwinder<bool> uw (_no_save_signal, true);
-				save_state ("", false, false, !saveas.include_media);
+				save_state_full ("", saveas.include_media ? SaveSnapshot : SaveAsSession);
 			}
 
 			/* switch back to the way things were */
@@ -5833,7 +6224,7 @@ Session::save_as (SaveAs& saveas)
 				unset_dirty ();
 			}
 
-			save_state ("", false, false, !saveas.include_media);
+			save_state_full ("", saveas.include_media ? SaveSnapshot : SaveAsSession);
 
 			/* the copying above was based on actually discovering files, not just iterating over the sources list.
 			   But if we're going to switch to the new (copied) session, we need to change the paths in the sources also.
@@ -5896,7 +6287,7 @@ Session::archive_session (const std::string& dest,
 
 	/* We are going to temporarily change some source properties,
 	 * don't allow any concurrent saves (periodic or otherwise */
-	Glib::Threads::Mutex::Lock lm (save_source_lock);
+	PBD::Mutex::Lock lm (save_source_lock);
 
 	disable_record (false);
 
@@ -5983,7 +6374,7 @@ Session::archive_session (const std::string& dest,
 	 */
 	size_t total_size = 0;
 	{
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 
 		/* build a list of used names */
 		std::set<std::string> audio_file_names;
@@ -6077,7 +6468,7 @@ Session::archive_session (const std::string& dest,
 			progress->set_progress (0);
 		}
 
-		Glib::Threads::Mutex::Lock lm (source_lock);
+		PBD::Mutex::Lock lm (source_lock);
 		for (SourceMap::const_iterator i = sources.begin(); i != sources.end(); ++i) {
 			if (std::dynamic_pointer_cast<SilentFileSource> (i->second)) {
 				continue;

@@ -20,6 +20,7 @@
 
 #include <string>
 
+#include "pbd/rwlock.h"
 #include "ardour/transport_master.h"
 #include "ardour/types.h"
 
@@ -49,7 +50,7 @@ class LIBARDOUR_API TransportMasterManager
 
 	typedef std::list<std::shared_ptr<TransportMaster> > TransportMasters;
 
-	int add (SyncSource type, std::string const & name, bool removeable = true);
+	int add (SyncSource type, std::string const & name);
 	int remove (std::string const & name);
 	void clear (bool emit = true);
 
@@ -61,7 +62,7 @@ class LIBARDOUR_API TransportMasterManager
 	double get_current_speed_in_process_context() const { return _master_speed; }
 	samplepos_t get_current_position_in_process_context() const { return _master_position; }
 
-	std::shared_ptr<TransportMaster> current() const { return _current_master; }
+	std::shared_ptr<TransportMaster> current() const;
 	int set_current (std::shared_ptr<TransportMaster>);
 	int set_current (SyncSource);
 	int set_current (std::string const &);
@@ -91,10 +92,10 @@ class LIBARDOUR_API TransportMasterManager
   private:
 	TransportMasterManager();
 
-	TransportMasters      _transport_masters;
-	mutable Glib::Threads::RWLock  lock;
-	double                _master_speed;
-	samplepos_t           _master_position;
+	TransportMasters    _transport_masters;
+	mutable PBD::RWLock _lock;
+	double              _master_speed;
+	samplepos_t         _master_position;
 
 	std::shared_ptr<TransportMaster> _current_master;
 	Session* _session;

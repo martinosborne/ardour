@@ -27,6 +27,7 @@
 #include <vector>
 #include <algorithm>
 
+#include <glib.h>
 #include <boost/tokenizer.hpp>
 
 #include "pbd/debug.h"
@@ -102,14 +103,20 @@ PBD::new_debug_bit (const char* name)
 }
 
 void
+PBD::set_debug_bits (DebugBits db)
+{
+	debug_bits = db;
+}
+
+void
 PBD::debug_only_print (const char* prefix, string str)
 {
 	if ((PBD::debug_bits & DEBUG::ThreadName).any()) {
-		printf ("0x%lx (%s) ", (intptr_t) DEBUG_THREAD_SELF, pthread_name());
+		printf ("0x%" PRIxPTR " (%s) ", (intptr_t) DEBUG_THREAD_SELF, pthread_name());
 	}
 
 	if ((PBD::debug_bits & DEBUG::DebugTimestamps).any()) {
-		printf ("%ld %s: %s", g_get_monotonic_time(), prefix, str.c_str());
+		printf ("%" PRId64 " %s: %s", g_get_monotonic_time(), prefix, str.c_str());
 	} else {
 		printf ("%s: %s", prefix, str.c_str());
 	}
@@ -148,7 +155,7 @@ PBD::parse_debug_options (const char* str)
 		for (map<const char*,DebugBits>::iterator i = _debug_bit_map().begin(); i != _debug_bit_map().end(); ++i) {
 			const char* cstr = (*tok_iter).c_str();
 
-			if (strncasecmp (cstr, i->first, strlen (cstr)) == 0) {
+			if (g_ascii_strncasecmp (cstr, i->first, strlen (cstr)) == 0) {
 				debug_bits |= i->second;
 				cout << string_compose (X_("Debug flag '%1' set\n"), i->first);
 			}

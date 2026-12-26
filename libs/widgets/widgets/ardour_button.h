@@ -108,8 +108,17 @@ class LIBWIDGETS_API ArdourButton : public CairoWidget , public Gtkmm2ext::Activ
 		RIGHT        = 0xA
 	};
 
+	enum BorderMask {
+		HIDE_NONE         = 0x0,
+		HIDE_LEFT         = 0x1,
+		HIDE_RIGHT        = 0x2,
+		HIDE_TOP          = 0x4,
+		HIDE_BOTTOM       = 0x8
+	};
+
 	void set_corner_radius (float);
 	void set_corner_mask (int);
+	void set_border_mask (int);
 
 	void set_text (const std::string&, bool markup = false);
 	const std::string& get_text () const { return _text; }
@@ -149,6 +158,8 @@ class LIBWIDGETS_API ArdourButton : public CairoWidget , public Gtkmm2ext::Activ
 	bool on_touch_end_event (GdkEventTouch*);
 
 	void set_image (const Glib::RefPtr<Gdk::Pixbuf>&);
+
+	uint32_t get_contrasting_color (const uint32_t background_color);
 
 	void set_fixed_colors   (const uint32_t active_color, const uint32_t inactive_color);
 	void set_active_color   (const uint32_t active_color);
@@ -206,6 +217,7 @@ class LIBWIDGETS_API ArdourButton : public CairoWidget , public Gtkmm2ext::Activ
 	float _diameter;
 	float _corner_radius;
 	int   _corner_mask;
+	int   _border_mask;
 
 	double _angle;
 	float _xalign, _yalign;

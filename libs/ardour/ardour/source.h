@@ -25,13 +25,13 @@
 #include <atomic>
 #include <memory>
 #include <string>
-#include <set>
 
-#include <glibmm/threads.h>
-
+#include "pbd/mutex.h"
+#include "pbd/rwlock.h"
 #include "pbd/statefuldestructible.h"
 
 #include "ardour/ardour.h"
+#include "ardour/scale_provider.h"
 #include "ardour/session_object.h"
 #include "ardour/data_type.h"
 #include "ardour/segment_descriptor.h"
@@ -41,7 +41,8 @@ namespace ARDOUR {
 class Session;
 
 class LIBARDOUR_API Source : public SessionObject,
-		public std::enable_shared_from_this<ARDOUR::Source>
+                             public std::enable_shared_from_this<ARDOUR::Source>,
+                             public ScaleProvider
 {
 public:
 	enum Flag {
@@ -57,10 +58,11 @@ public:
 		Empty = 0x100, /* used for MIDI only */
 		RF64_RIFF = 0x200,
 		Missing = 0x400, /* used for MIDI only */
+		Transient = 0x800, /* do not save with session */
 	};
 
-	typedef Glib::Threads::RWLock::ReaderLock ReaderLock;
-	typedef Glib::Threads::RWLock::WriterLock WriterLock;
+	typedef PBD::RWLock::ReaderLock ReaderLock;
+	typedef PBD::RWLock::WriterLock WriterLock;
 
 	Source (Session&, DataType type, const std::string& name, Flag flags=Flag(0));
 	Source (Session&, const XMLNode&);
@@ -137,8 +139,9 @@ public:
 
 	void set_allow_remove_if_empty (bool yn);
 
-	Glib::Threads::RWLock& mutex() { return _lock; }
+	PBD::RWLock& mutex() { return _lock; }
 	Flag flags() const { return _flags; }
+	bool transient() const { return _flags & Transient; }
 
 	virtual void inc_use_count ();
 	virtual void dec_use_count ();
@@ -177,8 +180,8 @@ public:
 	typedef std::vector<SegmentDescriptor> SegmentDescriptors;
 	SegmentDescriptors segment_descriptors;
 
-	mutable Glib::Threads::RWLock _lock;
-	mutable Glib::Threads::Mutex _analysis_lock;
+	mutable PBD::RWLock _lock;
+	mutable PBD::Mutex _analysis_lock;
 
   private:
 	void fix_writable_flags ();

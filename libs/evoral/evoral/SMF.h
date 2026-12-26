@@ -22,10 +22,10 @@
 #ifndef EVORAL_SMF_HPP
 #define EVORAL_SMF_HPP
 
-#include <glibmm/threads.h>
-
 #include <memory>
 #include <set>
+
+#include "pbd/mutex.h"
 
 #include "temporal/beats.h"
 
@@ -155,12 +155,23 @@ public:
 
 	std::shared_ptr<Temporal::TempoMap> tempo_map (bool& provided) const;
 
+	void mark_for_export (bool yn) { _for_export = yn; }
+
+	class ExportControl {
+	  public:
+		ExportControl (std::shared_ptr<SMF> s) : smf (s) { smf->mark_for_export (true); };
+		~ExportControl () { smf->mark_for_export (false); }
+
+	  private:
+		std::shared_ptr<SMF> smf;
+	};
+
   private:
 	smf_t*       _smf;
 	smf_track_t* _smf_track;
 	bool         _empty; ///< true iff file contains(non-empty) events
 
-	mutable Glib::Threads::Mutex _smf_lock;
+	mutable PBD::Mutex _smf_lock;
 
 	mutable Markers _markers;
 
@@ -169,6 +180,7 @@ public:
 	bool         _has_pgm_change;
 	int          _num_channels;
 	UsedChannels _used_channels;
+	bool         _for_export;
 
 	void end_track ();
 };

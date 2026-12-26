@@ -185,9 +185,9 @@ Biquad::run (float* data, const uint32_t n_samples)
 {
 	for (uint32_t i = 0; i < n_samples; ++i) {
 		const float xn = data[i];
-		const float z  = _b0 * xn + _z1;
-		_z1            = _b1 * xn - _a1 * z + _z2;
-		_z2            = _b2 * xn - _a2 * z;
+		const float z  = fma (_b0, xn, _z1);
+		_z1            = fma (_b1, xn, fma (- _a1, z, _z2));
+		_z2            = fma (_b2, xn, - _a2 * z);
 		data[i]        = z;
 	}
 
@@ -484,7 +484,7 @@ FFTSpectrum::FFTSpectrum (uint32_t window_size, double rate)
 FFTSpectrum::~FFTSpectrum ()
 {
 	{
-		Glib::Threads::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+		PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
 		fftwf_destroy_plan (_fftplan);
 	}
 	fftwf_free (_fft_data_in);
@@ -497,7 +497,7 @@ void
 FFTSpectrum::init (uint32_t window_size, double rate)
 {
 	assert (window_size > 0);
-	Glib::Threads::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+	PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
 
 	_fft_window_size  = window_size;
 	_fft_data_size    = window_size / 2;
@@ -602,7 +602,7 @@ PerceptualAnalyzer::PerceptualAnalyzer (double sample_rate, int ipsize)
 PerceptualAnalyzer::~PerceptualAnalyzer ()
 {
 	if (_fftplan) {
-		Glib::Threads::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+		PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
 		fftwf_destroy_plan (_fftplan);
 	}
 	delete _power;
@@ -615,7 +615,7 @@ PerceptualAnalyzer::~PerceptualAnalyzer ()
 void
 PerceptualAnalyzer::init ()
 {
-	Glib::Threads::Mutex::Lock lk (ARDOUR::fft_planner_lock);
+	PBD::Mutex::Lock lk (ARDOUR::fft_planner_lock);
 	if (_fftplan) {
 		fftwf_destroy_plan (_fftplan);
 	}

@@ -22,6 +22,8 @@
 
 #include "temporal/domain_provider.h"
 
+#include "pbd/mutex.h"
+
 #include "ardour/ardour.h"
 #include "ardour/automation_control.h"
 #include "ardour/chan_mapping.h"
@@ -138,6 +140,7 @@ public:
 	void truncate_automation_start (timecnt_t);
 	void truncate_automation_end (timepos_t);
 	void x_scale_automation (Temporal::ratio_t);
+	void shift_automation (timepos_t const& time, timecnt_t const& distance);
 
 	bool can_support_io_configuration (const ChanCount& in, ChanCount& out);
 	bool configure_io (ChanCount in, ChanCount out);
@@ -203,7 +206,7 @@ private:
 
 	XMLNode* _state;
 
-	mutable Glib::Threads::Mutex _process_lock;
+	mutable PBD::Mutex _process_lock;
 };
 
 } // namespace ARDOUR

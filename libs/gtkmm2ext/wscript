@@ -25,6 +25,7 @@ gtkmm2ext_sources = [
         'cairo_packer.cc',
         'cairo_theme.cc',
         'cairo_widget.cc',
+        'cell_renderer_button.cc',
         'cell_renderer_color_selector.cc',
         'cell_renderer_pixbuf_multi.cc',
         'cell_renderer_pixbuf_toggle.cc',
@@ -79,9 +80,9 @@ def build(bld):
     obj.defines     += [
                     'PACKAGE="' + I18N_PACKAGE + '"',
                     'LOCALEDIR="' + os.path.join(
-                            os.path.normpath(bld.env['DATADIR']), 'locale') + '"']
+                            autowaf.normpath(bld.env['DATADIR']), 'locale') + '"']
     if sys.platform == 'darwin':
-        obj.source += ['gtkapplication_quartz.mm', 'nsglview.mm']
+        obj.source += ['gtkapplication_quartz.mm']
         obj.uselib += ' OSX'
     else:
         obj.source += ['gtkapplication_x11.c']

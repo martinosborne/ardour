@@ -32,7 +32,6 @@
 
 #include "midi++/types.h"
 
-#include "ardour/mode.h"
 #include "ardour/types.h"
 
 #include "control_protocol/control_protocol.h"
@@ -97,7 +96,7 @@ class LaunchPadX : public MIDISurface
 	bool light_logo();
 	void all_pads_out ();
 
-	LaunchPadX (ARDOUR::Session&);
+	LaunchPadX (ARDOUR::Session&, ARDOUR::CPDeviceIdentifier const &);
 	~LaunchPadX ();
 
 	static bool available ();

@@ -99,7 +99,7 @@ SurfacePort::~SurfacePort()
 	} else {
 		if (_async_in) {
 			DEBUG_TRACE (DEBUG::MackieControl, string_compose ("unregistering input port %1\n", _async_in->name()));
-			Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+			PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 			AudioEngine::instance()->unregister_port (_async_in);
 			_async_in.reset ((ARDOUR::Port*) 0);
 		}
@@ -107,7 +107,7 @@ SurfacePort::~SurfacePort()
 		if (_async_out) {
 			_output_port->drain (10000, 250000);
 			DEBUG_TRACE (DEBUG::MackieControl, string_compose ("unregistering output port %1\n", _async_out->name()));
-			Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+			PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 			AudioEngine::instance()->unregister_port (_async_out);
 			_async_out.reset ((ARDOUR::Port*) 0);
 		}
@@ -212,11 +212,7 @@ SurfacePort::write (const MidiByteArray & mba)
 		std::cerr << "TOO LONG WRITE: " << mba << std::endl;
 	}
 
-	/* this call relies on std::vector<T> using contiguous storage. not
-	 * actually guaranteed by the standard, but way, way beyond likely.
-	 */
-
-	int count = output_port().write (&mba[0], mba.size(), 0);
+	int count = output_port().write (mba.data(), mba.size(), 0);
 
 	if  (count != (int) mba.size()) {
 

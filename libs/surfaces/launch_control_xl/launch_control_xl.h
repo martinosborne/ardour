@@ -32,7 +32,6 @@
 
 #include "midi++/types.h"
 
-#include "ardour/mode.h"
 #include "ardour/types.h"
 
 #include "control_protocol/control_protocol.h"
@@ -352,7 +351,7 @@ public:
 	};
 
 public:
-	LaunchControlXL(ARDOUR::Session &);
+	LaunchControlXL(ARDOUR::Session &, ARDOUR::CPDeviceIdentifier const &);
 	~LaunchControlXL();
 
 	std::list<std::shared_ptr<ARDOUR::Bundle> > bundles();

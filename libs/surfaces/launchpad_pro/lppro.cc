@@ -139,8 +139,8 @@ LaunchPadPro::probe (std::string& i, std::string& o)
 	return true;
 }
 
-LaunchPadPro::LaunchPadPro (ARDOUR::Session& s)
-	: MIDISurface (s, X_("Novation LaunchPad Pro"), X_("LaunchPad Pro"), true)
+LaunchPadPro::LaunchPadPro (ARDOUR::Session& s, CPDeviceIdentifier const & cpdi)
+	: MIDISurface (s, cpdi, true)
 	, logo_color (4)
 	, scroll_x_offset  (0)
 	, scroll_y_offset  (0)
@@ -272,7 +272,7 @@ LaunchPadPro::begin_using_device ()
 	AsyncMIDIPort* asp;
 
 	asp = dynamic_cast<AsyncMIDIPort*> (_daw_in_port);
-	asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (this, &MIDISurface::midi_input_handler), _daw_in_port));
+	asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (*this, &MIDISurface::midi_input_handler), _daw_in_port));
 	asp->xthread().attach (main_loop()->get_context());
 
 	light_logo ();
@@ -905,7 +905,7 @@ LaunchPadPro::ports_release ()
 	asp->drain (10000, 500000);
 
 	{
-		Glib::Threads::Mutex::Lock em (AudioEngine::instance()->process_lock());
+		PBD::Mutex::Lock em (AudioEngine::instance()->process_lock());
 		AudioEngine::instance()->unregister_port (_daw_in);
 		AudioEngine::instance()->unregister_port (_daw_out);
 	}

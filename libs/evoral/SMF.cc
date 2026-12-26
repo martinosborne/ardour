@@ -40,7 +40,7 @@
 #include "evoral/SMF.h"
 #include "evoral/midi_util.h"
 
-#ifdef COMPILER_MSVC
+#if defined COMPILER_MSVC && !defined WAF_BUILD
 extern double round(double x);
 #endif
 
@@ -55,6 +55,7 @@ SMF::SMF()
 	, _n_note_on_events (0)
 	, _has_pgm_change (false)
 	, _num_channels (0)
+	, _for_export (false)
 	{};
 
 SMF::~SMF()
@@ -71,14 +72,14 @@ SMF::smf_format () const
 uint16_t
 SMF::num_tracks() const
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 	return (uint16_t) (_smf ? _smf->number_of_tracks : 0);
 }
 
 uint16_t
 SMF::ppqn() const
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 	return _smf->ppqn;
 }
 
@@ -88,7 +89,7 @@ SMF::ppqn() const
 int
 SMF::seek_to_track(int track)
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 	_smf_track = smf_get_track_by_number(_smf, track);
 	if (_smf_track != NULL) {
 		_smf_track->next_event_number = (_smf_track->number_of_events == 0) ? 0 : 1;
@@ -132,7 +133,7 @@ SMF::test(const std::string& path)
 int
 SMF::open(const std::string& path, int track, bool scan)
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	_num_channels     = 0;
 	_n_note_on_events = 0;
@@ -229,7 +230,7 @@ SMF::open(const std::string& path, int track, bool scan)
 int
 SMF::create(const std::string& path, int track, uint16_t ppqn)
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	assert(track >= 1);
 	if (_smf) {
@@ -284,7 +285,7 @@ SMF::create(const std::string& path, int track, uint16_t ppqn)
 void
 SMF::close()
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	if (_smf) {
 		smf_delete(_smf);
@@ -297,7 +298,7 @@ SMF::close()
 void
 SMF::seek_to_start() const
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 	if (_smf_track) {
 		_smf_track->next_event_number = std::min(_smf_track->number_of_events, (size_t)1);
 	} else {
@@ -325,7 +326,7 @@ SMF::seek_to_start() const
 int
 SMF::read_event(uint32_t* delta_t, uint32_t* bufsize, uint8_t** buf, event_id_t* note_id) const
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	smf_event_t* event;
 	bool is_meta;
@@ -477,7 +478,7 @@ SMF::is_tempo_or_meter_related (uint8_t const* buf, uint32_t size)
 int
 SMF::append_event_delta (uint32_t delta_t, uint32_t size, const uint8_t* buf, event_id_t note_id, bool allow_meta)
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	if (size == 0) {
 		return 0;
@@ -533,13 +534,13 @@ SMF::append_event_delta (uint32_t delta_t, uint32_t size, const uint8_t* buf, ev
 	 */
 
 	uint8_t const c = buf[0] & 0xf0;
-	bool const store_id = (
-		c == MIDI_CMD_NOTE_ON ||
-		c == MIDI_CMD_NOTE_OFF ||
-		c == MIDI_CMD_NOTE_PRESSURE ||
-		c == MIDI_CMD_PGM_CHANGE ||
-		(c == MIDI_CMD_CONTROL && (buf[1] == MIDI_CTL_MSB_BANK || buf[1] == MIDI_CTL_LSB_BANK))
-	                       );
+	bool const store_id = (!_for_export && (
+		                       (c == MIDI_CMD_NOTE_ON ||
+		                        c == MIDI_CMD_NOTE_OFF ||
+		                        c == MIDI_CMD_NOTE_PRESSURE ||
+		                        c == MIDI_CMD_PGM_CHANGE ||
+		                        (c == MIDI_CMD_CONTROL && (buf[1] == MIDI_CTL_MSB_BANK || buf[1] == MIDI_CTL_LSB_BANK))
+			                       )));
 
 	if (store_id && note_id >= 0) {
 		int idlen;
@@ -589,7 +590,7 @@ SMF::append_event_delta (uint32_t delta_t, uint32_t size, const uint8_t* buf, ev
 void
 SMF::begin_write()
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	assert(_smf_track);
 	smf_track_delete(_smf_track);
@@ -612,7 +613,7 @@ SMF::end_track ()
 void
 SMF::end_write (string const & path)
 {
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	if (!_smf) {
 		return;
@@ -634,6 +635,8 @@ SMF::end_write (string const & path)
 			 (void) smf_track_add_eot_pulses (trk, their_pulses);
 		}
 	}
+
+	std::cerr << "SMF::end write with for export = " << _for_export << std::endl;
 
 	if (smf_save(_smf, f) != 0) {
 		fclose(f);
@@ -685,7 +688,7 @@ SMF::track_names(vector<string>& names) const
 
 	names.clear ();
 
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	for (uint16_t n = 0; n < _smf->number_of_tracks; ++n) {
 		smf_track_t* trk = smf_get_track_by_number (_smf, n+1);
@@ -714,7 +717,7 @@ SMF::instrument_names(vector<string>& names) const
 
 	names.clear ();
 
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	for (uint16_t n = 0; n < _smf->number_of_tracks; ++n) {
 		smf_track_t* trk = smf_get_track_by_number (_smf, n+1);
@@ -771,7 +774,7 @@ SMF::load_markers ()
 		return;
 	}
 
-	Glib::Threads::Mutex::Lock lm (_smf_lock);
+	PBD::Mutex::Lock lm (_smf_lock);
 
 	if (_smf_track) {
 		_smf_track->next_event_number = std::min(_smf_track->number_of_events, (size_t)1);
@@ -796,17 +799,17 @@ SMF::load_markers ()
 					allow_empty = true;
 					break;
 				case 0x01: // "Text:"
-					/* fallthtough */
+					[[fallthrough]];
 				case 0x02: // "Copyright:"
-					/* fallthtough */
+					[[fallthrough]];
 				case 0x03: // "Sequence/Track Name:"
-					/* fallthtough */
+					[[fallthrough]];
 				case 0x04: // "Instrument:"
-					/* fallthtough */
+					[[fallthrough]];
 				case 0x08: // "Program Name:"
-					/* fallthtough */
+					[[fallthrough]];
 				case 0x09: // "Device (Port) Name:"
-					/* fallthtough */
+					[[fallthrough]];
 				default:
 					continue;
 			}
@@ -851,7 +854,9 @@ SMF::tempo_map (bool& provided) const
 	}
 
 	Meter last_meter (4, 4);
+	Temporal::Tempo last_tempo (120, 4);
 	bool have_initial_meter = false;
+	bool have_initial_tempo = false;
 	bool empty (true);
 	new_map->smf_begin ();
 
@@ -877,8 +882,11 @@ SMF::tempo_map (bool& provided) const
 			bbt = new_map->bbt_at (timepos_t (beats));
 		}
 
-		TempoPoint* tp = new TempoPoint (*new_map, tempo, sc, beats, bbt);
-		new_map->smf_add (*tp);
+		if (!have_initial_tempo || !(tempo == last_tempo)) {
+			TempoPoint* tp = new TempoPoint (*new_map, tempo, sc, beats, bbt);
+			new_map->smf_add (*tp);
+			have_initial_tempo = true;
+		}
 
 		if (!have_initial_meter || !(meter == last_meter)) {
 			MeterPoint* mp = new MeterPoint (*new_map, meter, sc, beats, bbt);
@@ -887,6 +895,7 @@ SMF::tempo_map (bool& provided) const
 		}
 
 		last_meter = meter;
+		last_tempo = tempo;
 		empty = false;
 	}
 	new_map->smf_end();

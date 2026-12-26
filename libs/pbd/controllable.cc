@@ -20,6 +20,8 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
+#include <cmath>
+
 #include "pbd/controllable.h"
 #include "pbd/enumwriter.h"
 #include "pbd/xml++.h"
@@ -37,7 +39,7 @@ PBD::Signal<void(std::weak_ptr<PBD::Controllable> )> Controllable::StopLearning;
 PBD::Signal<void(std::weak_ptr<PBD::Controllable> )> Controllable::GUIFocusChanged;
 PBD::Signal<void(std::weak_ptr<PBD::Controllable> )> Controllable::ControlTouched;
 
-Glib::Threads::RWLock Controllable::registry_lock;
+PBD::RWLock Controllable::registry_lock;
 Controllable::Controllables Controllable::registry;
 PBD::ScopedConnectionList Controllable::registry_connections;
 
@@ -113,10 +115,39 @@ Controllable::clear_flag (Flag f)
 	_flags = Flag ((int)_flags & ~f);
 }
 
+float
+Controllable::numeric_entry_convert (float val, bool to_user_value)
+{
+	if (_numeric_entry_convert) {
+		if (to_user_value) {
+			return _numeric_entry_convert (interface_to_internal (val), true);
+		}else {
+			return internal_to_interface (_numeric_entry_convert (val, false));
+		}
+	} else if (is_gain_like ()) {
+		/* the c'tor could set up a _numeric_entry_convert std::function instead */
+		if (to_user_value) {
+			float coeff = interface_to_internal (val);
+			float db = coeff > 1e-16 ? 20.0f * log10f (coeff) : -320.0f;
+			return db;
+		} else {
+			float db = val;
+			float coeff = db > -320.f ? powf (10.0f, db * 0.05f) : 0.0f;
+			return internal_to_interface (coeff);
+		}
+	} else {
+		if (to_user_value) {
+			return interface_to_internal (val);
+		} else {
+			return internal_to_interface (val);
+		}
+	}
+}
+
 void
 Controllable::add (Controllable& ctl)
 {
-	Glib::Threads::RWLock::WriterLock lm (registry_lock);
+	PBD::RWLock::WriterLock lm (registry_lock);
 	registry.insert (&ctl);
 	ctl.DropReferences.connect_same_thread (registry_connections, std::bind (&Controllable::remove, &ctl));
 	ctl.Destroyed.connect_same_thread (registry_connections, std::bind (&Controllable::remove, &ctl));
@@ -125,7 +156,7 @@ Controllable::add (Controllable& ctl)
 void
 Controllable::remove (Controllable* ctl)
 {
-	Glib::Threads::RWLock::WriterLock lm (registry_lock);
+	PBD::RWLock::WriterLock lm (registry_lock);
 	Controllables::iterator i = std::find (registry.begin(), registry.end(), ctl);
 	if (i != registry.end()) {
 		registry.erase (i);
@@ -135,7 +166,7 @@ Controllable::remove (Controllable* ctl)
 std::shared_ptr<Controllable>
 Controllable::by_id (const ID& id)
 {
-	Glib::Threads::RWLock::ReaderLock lm (registry_lock);
+	PBD::RWLock::ReaderLock lm (registry_lock);
 
 	for (Controllables::iterator i = registry.begin(); i != registry.end(); ++i) {
 		if ((*i)->id() == id) {
@@ -149,7 +180,7 @@ ControllableSet
 Controllable::registered_controllables ()
 {
 	ControllableSet rv;
-	Glib::Threads::RWLock::ReaderLock lm (registry_lock);
+	PBD::RWLock::ReaderLock lm (registry_lock);
 	for (auto const& i : registry) {
 		try {
 			rv.insert (i->shared_from_this ());
@@ -164,7 +195,7 @@ Controllable::registered_controllables ()
 void
 Controllable::dump_registry ()
 {
-	Glib::Threads::RWLock::ReaderLock lm (registry_lock);
+	PBD::RWLock::ReaderLock lm (registry_lock);
 	if (registry.size() == 0) {
 		return;
 	}

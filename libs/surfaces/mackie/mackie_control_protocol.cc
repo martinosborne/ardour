@@ -26,16 +26,20 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
+#include <regex>
 #include <sstream>
 #include <vector>
 #include <iomanip>
 
 #include <inttypes.h>
 #include <float.h>
-#include <sys/time.h>
 #include <errno.h>
 
 #include <glibmm/miscutils.h>
+
+#if defined COMPILER_MSVC && defined WAF_BUILD
+#define NOMINMAX
+#endif
 
 #include "midi++/types.h"
 #include "midi++/port.h"
@@ -44,7 +48,9 @@
 #include "pbd/error.h"
 #include "pbd/memento_command.h"
 #include "pbd/convert.h"
+#include "pbd/strsplit.h"
 
+#include "ardour/audioengine.h"
 #include "ardour/audio_track.h"
 #include "ardour/automation_control.h"
 #include "ardour/async_midi_port.h"
@@ -112,10 +118,23 @@ const int MACKIE_NAMESPACE::MackieControlProtocol::MAIN_MODIFIER_MASK = (MackieC
 						       MackieControlProtocol::MODIFIER_SHIFT|
 						       MackieControlProtocol::MODIFIER_CMDALT);
 
-MACKIE_NAMESPACE::MackieControlProtocol* MACKIE_NAMESPACE::MackieControlProtocol::_instance = 0;
+MACKIE_NAMESPACE::DeviceInfo       MackieControlProtocol::_device_info;
+MACKIE_NAMESPACE::DeviceProfile    MackieControlProtocol::_device_profile;
 
-MackieControlProtocol::MackieControlProtocol (Session& session, const char* pname)
-	: ControlProtocol (session, pname)
+void
+MackieControlProtocol::init ()
+{
+	static bool _init_done = false;
+
+	if (!_init_done) {
+		DeviceInfo::reload_device_info ();
+		DeviceProfile::reload_device_profiles ();
+		_init_done = true;
+	}
+}
+
+MackieControlProtocol::MackieControlProtocol (Session& session, CPDeviceIdentifier const & cpdi)
+	: ControlProtocol (session, cpdi)
 	, AbstractUI<MackieControlUIRequest> (name())
 	, _current_initial_bank (0)
 	, _timecode_last (10, '\0')
@@ -136,20 +155,17 @@ MackieControlProtocol::MackieControlProtocol (Session& session, const char* pnam
 	, marker_modifier_consumed_by_button (false)
 	, nudge_modifier_consumed_by_button (false)
 {
-	DEBUG_TRACE (DEBUG::MackieControl, "MackieControlProtocol::MackieControlProtocol\n");
+	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("MackieControlProtocol::MackieControlProtocol as %1\n", cpdi.device_name));
 
 	_subview = MACKIE_NAMESPACE::SubviewFactory::instance()->create_subview(Subview::None, *this, std::shared_ptr<Stripable>());
 
-	DeviceInfo::reload_device_info ();
-	DeviceProfile::reload_device_profiles ();
+	set_device_info (cpdi.device_name);
 
 	for (int i = 0; i < 9; i++) {
 		_last_bank[i] = 0;
 	}
 
 	PresentationInfo::Change.connect (gui_connections, MISSING_INVALIDATOR, std::bind (&MackieControlProtocol::notify_presentation_info_changed, this, _1), this);
-
-	_instance = this;
 
 	build_button_map ();
 }
@@ -184,8 +200,6 @@ MackieControlProtocol::~MackieControlProtocol()
 	catch (...) {
 		cout << "~MackieControlProtocol caught unknown" << endl;
 	}
-
-	_instance = 0;
 
 	DEBUG_TRACE (DEBUG::MackieControl, "MackieControlProtocol::~MackieControlProtocol done\n");
 }
@@ -222,34 +236,15 @@ bool
 MackieControlProtocol::stripable_is_locked_to_strip (std::shared_ptr<Stripable> r) const
 {
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
-		for (Surfaces::const_iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
-			if ((*si)->stripable_is_locked_to_strip (r)) {
+		PBD::Mutex::Lock lm (surfaces_lock);
+		for (auto const & surface : surfaces) {
+			if (surface->stripable_is_locked_to_strip (r)) {
 				return true;
 			}
 		}
 	}
 	return false;
 }
-
-// predicate for sort call in get_sorted_stripables
-struct StripableByPresentationOrder
-{
-	bool operator () (const std::shared_ptr<Stripable> & a, const std::shared_ptr<Stripable> & b) const
-	{
-		return a->presentation_info().order() < b->presentation_info().order();
-	}
-
-	bool operator () (const Stripable & a, const Stripable & b) const
-	{
-		return a.presentation_info().order() < b.presentation_info().order();
-	}
-
-	bool operator () (const Stripable * a, const Stripable * b) const
-	{
-		return a->presentation_info().order() < b->presentation_info().order();
-	}
-};
 
 struct mcpStripableSorter
 {
@@ -383,7 +378,7 @@ MackieControlProtocol::n_strips (bool with_locked_strips) const
 	uint32_t strip_count = 0;
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		for (Surfaces::const_iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
 			strip_count += (*si)->n_strips (with_locked_strips);
 		}
@@ -395,6 +390,11 @@ MackieControlProtocol::n_strips (bool with_locked_strips) const
 int
 MackieControlProtocol::switch_banks (uint32_t initial, bool force)
 {
+	/* The semantics of "initial" are: the nth-Stripable of whatever list
+	   ::get_sorted_stripahles() returns for us, given the current view
+	   mode.
+	*/
+
 	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("switch banking to start at %1 force ? %2 current = %3\n", initial, force, _current_initial_bank));
 
 	if (initial == _current_initial_bank && !force) {
@@ -403,17 +403,15 @@ MackieControlProtocol::switch_banks (uint32_t initial, bool force)
 	}
 
 	Sorted sorted = get_sorted_stripables();
-	uint32_t strip_cnt = n_strips (false); // do not include locked strips
-					       // in this count
 
-	if (initial >= sorted.size() && !force) {
-		DEBUG_TRACE (DEBUG::MackieControl, string_compose ("bank target %1 exceeds route range %2\n",
-		                                                   _current_initial_bank, sorted.size()));
-		/* too high, we can't get there */
+	if (initial >=  sorted.size()) {
+		DEBUG_TRACE (DEBUG::MackieControl, string_compose ("cannot bank to %1 since we only have %2\n", initial, sorted.size()));
 		return -1;
 	}
 
-	if (sorted.size() <= strip_cnt && _current_initial_bank == 0 && !force) {
+	uint32_t strip_cnt = n_strips (false); // do not include locked strips
+
+	if ((sorted.size() <= strip_cnt) && (_current_initial_bank == 0) && !force) {
 		/* no banking - not enough stripables to fill all strips and we're
 		 * not at the first one.
 		 */
@@ -422,63 +420,119 @@ MackieControlProtocol::switch_banks (uint32_t initial, bool force)
 		return -1;
 	}
 
+	Sorted::iterator first = sorted.begin();
+	uint32_t n = initial;
+	while (n) {
+		first++;
+		--n;
+	}
+
 	_current_initial_bank = initial;
 	_current_selected_track = -1;
 
 	// Map current bank of stripables onto each surface(+strip)
 
-	if (_current_initial_bank < sorted.size()) {
 
-		DEBUG_TRACE (DEBUG::MackieControl, string_compose ("switch to %1, %2, available stripables %3 on %4 surfaces\n",
-								   _current_initial_bank, strip_cnt, sorted.size(),
-								   surfaces.size()));
+	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("switch to %1, %2, available stripables %3 on %4 surfaces\n",
+	                                                   _current_initial_bank, strip_cnt, sorted.size(),
+	                                                   surfaces.size()));
 
-		// link stripables to strips
+	// link stripables to strips
 
-		Sorted::iterator r = sorted.begin() + _current_initial_bank;
+	Sorted::iterator r = first;
 
-		{
-			Glib::Threads::Mutex::Lock lm (surfaces_lock);
-			for (Surfaces::iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
-				vector<std::shared_ptr<Stripable> > stripables;
-				uint32_t added = 0;
+	{
+		PBD::Mutex::Lock lm (surfaces_lock);
+		for (Surfaces::iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
 
-				DEBUG_TRACE (DEBUG::MackieControl, string_compose ("surface has %1 unlocked strips\n", (*si)->n_strips (false)));
+			vector<std::shared_ptr<Stripable> > stripables;
+			uint32_t added = 0;
 
-				for (; r != sorted.end() && added < (*si)->n_strips (false); ++r, ++added) {
-					stripables.push_back (*r);
-				}
+			DEBUG_TRACE (DEBUG::MackieControl, string_compose ("surface has %1 unlocked strips\n", (*si)->n_strips (false)));
 
-				DEBUG_TRACE (DEBUG::MackieControl, string_compose ("give surface %1 stripables\n", stripables.size()));
+			for (; r != sorted.end() && added < (*si)->n_strips (false); ++r, ++added) {
+				stripables.push_back (*r);
+			}
 
-				(*si)->map_stripables (stripables);
+			DEBUG_TRACE (DEBUG::MackieControl, string_compose ("give surface %1 stripables\n", stripables.size()));
 
-				// Force RGB update on next redisplay
-				if (_device_info.is_v1m() || _device_info.is_p1m() || _device_info.is_p1nano()) {
-					(*si)->force_icon_rgb_update();
-				}
+			(*si)->map_stripables (stripables);
+
+			// Force RGB update on next redisplay
+			if (_device_info.is_v1m() || _device_info.is_p1m() || _device_info.is_p1nano()) {
+				(*si)->force_icon_rgb_update();
 			}
 		}
-
-	} else {
-		/* all strips need to be reset */
-		DEBUG_TRACE (DEBUG::MackieControl, string_compose ("clear all strips, bank target %1  is outside route range %2\n",
-		                                                   _current_initial_bank, sorted.size()));
-		{
-			Glib::Threads::Mutex::Lock lm (surfaces_lock);
-			for (Surfaces::iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
-				vector<std::shared_ptr<Stripable> > stripables;
-				/* pass in an empty stripables list, so that all strips will be reset */
-				(*si)->map_stripables (stripables);
-			}
-		}
-		return -1;
 	}
 
 	/* current bank has not been saved */
 	session->set_dirty();
 
 	return 0;
+}
+
+std::vector<CPDeviceIdentifier>
+MackieControlProtocol::enumerate ()
+{
+	/* SSL UF8 uses an inline version in its interface.cc implementation */
+
+	std::vector<CPDeviceIdentifier> devices;
+
+	for (const auto& [manufacturer,device] : DeviceInfo::device_info) {
+		devices.push_back (CPDeviceIdentifier ("Mackie Control Protocol", device.manufacturer(), device.name()));
+	}
+
+	return devices;
+}
+
+std::vector<CPDeviceIdentifier>
+MackieControlProtocol::detected ()
+{
+	std::vector<CPDeviceIdentifier> devices;
+	std::vector<std::string> midi_inputs;
+	std::vector<std::string> midi_outputs;
+
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsOutput), midi_inputs);
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsInput), midi_outputs);
+
+	if (midi_inputs.empty() || midi_outputs.empty()) {
+		return devices;
+	}
+
+	for (const auto& [manufacturer,device] : DeviceInfo::device_info) {
+
+		bool have_sending = false;
+		bool have_receiving = false;
+
+		std::string receiving_port (device.device_receiving_port_regex());
+		std::string sending_port (device.device_sending_port_regex());
+
+		if (!sending_port.empty()) {
+			std::regex rx (sending_port);
+			for (auto const & input : midi_inputs) {
+				if (std::regex_search (input, rx)) {
+					have_sending = true;
+					break;
+				}
+			}
+		}
+
+		if (!receiving_port.empty()) {
+			std::regex rx (receiving_port);
+			for (auto const & output : midi_outputs) {
+				if (std::regex_search (output, rx)) {
+					have_receiving = true;
+					break;
+				}
+			}
+		}
+
+		if (have_receiving && have_sending) {
+			devices.push_back (CPDeviceIdentifier ("Mackie Control Protocol", device.manufacturer(), device.name()));
+		}
+	}
+
+	return devices;
 }
 
 int
@@ -501,6 +555,9 @@ MackieControlProtocol::set_active (bool yn)
 		if (!_device_info.name().empty()) {
 			set_device (_device_info.name(), true);
 		}
+
+
+		maybe_auto_connect ();
 
 		/* set up periodic task for timecode display and metering and automation
 		 */
@@ -543,10 +600,70 @@ MackieControlProtocol::set_active (bool yn)
 	return 0;
 }
 
+void
+MackieControlProtocol::maybe_auto_connect ()
+{
+	std::vector<std::string> midi_inputs;
+	std::vector<std::string> midi_outputs;
+
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsOutput), midi_inputs);
+	AudioEngine::instance()->get_ports ("", DataType::MIDI, PortFlags (IsPhysical|IsInput), midi_outputs);
+
+	if (midi_inputs.empty() || midi_outputs.empty()) {
+		return;
+	}
+
+	std::vector<std::string> receiving_ports;
+	std::vector<std::string> sending_ports;
+
+	split (_device_info.device_receiving_port_regex(), receiving_ports, '|');
+	split (_device_info.device_sending_port_regex(), sending_ports, '|');
+
+	if (receiving_ports.empty() || sending_ports.empty()) {
+		return;
+	}
+
+	auto receiving_port = receiving_ports.begin();
+	auto sending_port = sending_ports.begin();
+
+	Surfaces scopy;
+
+	{
+		PBD::Mutex::Lock lm (surfaces_lock);
+		scopy = surfaces;
+	}
+
+	for (auto & surface : scopy) {
+
+		std::regex srx (*sending_port);
+		for (auto const & input : midi_inputs) {
+			if (std::regex_search (input, srx)) {
+				surface->port().input().connect (input);
+				break;
+			}
+		}
+
+		std::regex rrx (*receiving_port);
+		for (auto const & output : midi_outputs) {
+			if (std::regex_search (output, rrx)) {
+				surface->port().output().connect (output);
+				break;
+			}
+		}
+
+		sending_port++;
+		receiving_port++;
+
+		if (sending_port == sending_ports.end() || receiving_port == receiving_ports.end()) {
+			break;
+		}
+	}
+}
+
 bool
 MackieControlProtocol::hui_heartbeat ()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		(*s)->hui_heartbeat ();
@@ -574,7 +691,7 @@ MackieControlProtocol::periodic ()
 	PBD::microseconds_t now_usecs = PBD::get_microseconds ();
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 			(*s)->periodic (now_usecs);
@@ -603,7 +720,7 @@ MackieControlProtocol::redisplay ()
 	PBD::microseconds_t now = PBD::get_microseconds ();
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 			(*s)->redisplay (now, false);
@@ -643,7 +760,7 @@ MackieControlProtocol::update_global_button (int id, MACKIE_NAMESPACE::LedState 
 	std::shared_ptr<MACKIE_NAMESPACE::Surface> surface;
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (!_master_surface) {
 			return;
@@ -668,7 +785,7 @@ MackieControlProtocol::update_global_button (int id, MACKIE_NAMESPACE::LedState 
 void
 MackieControlProtocol::update_global_led (int id, MACKIE_NAMESPACE::LedState ls)
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	if (surfaces.empty()) {
 		return;
@@ -696,7 +813,7 @@ MackieControlProtocol::device_ready ()
 	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("device ready init (active=%1)\n", active()));
 	// Clear the surface so that any left over control from other programs are reset.
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 			(*s)->zero_all ();
 		}
@@ -726,7 +843,7 @@ void
 MackieControlProtocol::initialize()
 {
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (surfaces.empty()) {
 			return;
@@ -823,7 +940,7 @@ MackieControlProtocol::set_device (const string& device_name, bool force)
 	*/
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		if (!surfaces.empty()) {
 			update_configuration_state ();
 		}
@@ -940,7 +1057,7 @@ MackieControlProtocol::create_surfaces ()
 		}
 
 		{
-			Glib::Threads::Mutex::Lock lm (surfaces_lock);
+			PBD::Mutex::Lock lm (surfaces_lock);
 			if (is_master) {
 				_master_surface = surface;
 			}
@@ -969,7 +1086,7 @@ MackieControlProtocol::create_surfaces ()
 
 			/* async MIDI port */
 
-			asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (this, &MackieControlProtocol::midi_input_handler), &input_port));
+			asp->xthread().set_receive_handler (sigc::bind (sigc::mem_fun (*this, &MackieControlProtocol::midi_input_handler), &input_port));
 			asp->xthread().attach (main_loop()->get_context());
 
 		} else {
@@ -1008,7 +1125,7 @@ MackieControlProtocol::create_surfaces ()
 	}
 
 	if (!_device_info.uses_ipmidi()) {
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 			(*s)->port().reconnect ();
 		}
@@ -1077,7 +1194,7 @@ MackieControlProtocol::get_state() const
 	node.set_property (X_("device-name"), _device_info.name());
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		update_configuration_state ();
 	}
 
@@ -1112,11 +1229,6 @@ MackieControlProtocol::set_state (const XMLNode & node, int version)
 	uint32_t bank = 0;
 	// fetch current bank
 	node.get_property (X_("bank"), bank);
-
-	std::string device_name;
-	if (node.get_property (X_("device-name"), device_name)) {
-		set_device_info (device_name);
-	}
 
 	std::string device_profile_name;
 	if (node.get_property (X_("device-profile"), device_profile_name)) {
@@ -1225,7 +1337,7 @@ MackieControlProtocol::format_timecode_timecode (samplepos_t now_sample)
 void
 MackieControlProtocol::update_timecode_display()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	if (surfaces.empty()) {
 		return;
@@ -1306,7 +1418,7 @@ void
 MackieControlProtocol::notify_routes_added (ARDOUR::RouteList & rl)
 {
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (surfaces.empty()) {
 			return;
@@ -1324,7 +1436,7 @@ MackieControlProtocol::notify_routes_added (ARDOUR::RouteList & rl)
 void
 MackieControlProtocol::notify_monitor_added_or_removed ()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 	for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		(*s)->master_monitor_may_have_changed ();
 	}
@@ -1336,7 +1448,7 @@ MackieControlProtocol::notify_solo_active_changed (bool active)
 	std::shared_ptr<MACKIE_NAMESPACE::Surface> surface;
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (surfaces.empty()) {
 			return;
@@ -1368,7 +1480,7 @@ MackieControlProtocol::notify_presentation_info_changed (PBD::PropertyChange con
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (surfaces.empty()) {
 			return;
@@ -1411,7 +1523,7 @@ MackieControlProtocol::notify_transport_state_changed()
 void
 MackieControlProtocol::notify_metering_state_changed()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		(*s)->notify_metering_state_changed ();
@@ -1428,7 +1540,7 @@ MackieControlProtocol::notify_record_state_changed ()
 	std::shared_ptr<MACKIE_NAMESPACE::Surface> surface;
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		if (surfaces.empty()) {
 			return;
 		}
@@ -1793,7 +1905,7 @@ MackieControlProtocol::redisplay_subview_mode ()
 	Surfaces copy; /* can't hold surfaces lock while calling Strip::subview_mode_changed */
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		copy = surfaces;
 	}
 
@@ -1819,7 +1931,7 @@ MackieControlProtocol::set_subview_mode (MACKIE_NAMESPACE::Subview::Mode sm, std
 
 		DEBUG_TRACE (DEBUG::MackieControl, "subview mode not OK\n");
 
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		if (!surfaces.empty()) {
 			if (!reason_why_subview_not_possible.empty()) {
@@ -1885,8 +1997,9 @@ MackieControlProtocol::set_view_mode (ViewMode m)
 void
 MackieControlProtocol::display_view_mode ()
 {
+	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("display view mode for %1\n", view_mode()));
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 
 		for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 			(*s)->update_view_mode_display (true);
@@ -1905,7 +2018,7 @@ MackieControlProtocol::set_flip_mode (FlipMode fm)
 		update_global_button (Button::Flip, on);
 	}
 
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	_flip_mode = fm;
 
@@ -1933,7 +2046,7 @@ MackieControlProtocol::force_special_stripable_to_strip (std::shared_ptr<Stripab
 		return;
 	}
 
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		if ((*s)->number() == surface) {
@@ -2204,7 +2317,7 @@ MackieControlProtocol::pull_stripable_range (DownButtonList& down, StripableList
 	DEBUG_TRACE (DEBUG::MackieControl, string_compose ("PRR %5 in list %1.%2 - %3.%4\n", first_surface, first_strip, last_surface, last_strip,
 							   down.size()));
 
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::const_iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 
@@ -2281,7 +2394,7 @@ MackieControlProtocol::clear_surfaces ()
 	clear_ports ();
 
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		_master_surface.reset ();
 		surfaces.clear ();
 	}
@@ -2293,7 +2406,7 @@ MackieControlProtocol::set_touch_sensitivity (int sensitivity)
 	sensitivity = min (9, sensitivity);
 	sensitivity = max (0, sensitivity);
 
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::const_iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		(*s)->set_touch_sensitivity (sensitivity);
@@ -2303,7 +2416,7 @@ MackieControlProtocol::set_touch_sensitivity (int sensitivity)
 void
 MackieControlProtocol::recalibrate_faders ()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (auto const& s : surfaces) {
 		s->recalibrate_faders ();
@@ -2313,7 +2426,7 @@ MackieControlProtocol::recalibrate_faders ()
 void
 MackieControlProtocol::toggle_backlight ()
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (auto const& s : surfaces) {
 		s->toggle_backlight ();
@@ -2323,7 +2436,7 @@ MackieControlProtocol::toggle_backlight ()
 std::shared_ptr<MACKIE_NAMESPACE::Surface>
 MackieControlProtocol::get_surface_by_raw_pointer (void* ptr) const
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (auto const& s : surfaces) {
 		if (s.get() == (MACKIE_NAMESPACE::Surface*) ptr) {
@@ -2337,7 +2450,7 @@ MackieControlProtocol::get_surface_by_raw_pointer (void* ptr) const
 std::shared_ptr<MACKIE_NAMESPACE::Surface>
 MackieControlProtocol::nth_surface (uint32_t n) const
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::const_iterator s = surfaces.begin(); s != surfaces.end(); ++s, --n) {
 		if (n == 0) {
@@ -2353,13 +2466,13 @@ MackieControlProtocol::connection_handler (std::weak_ptr<ARDOUR::Port> wp1, std:
 {
 	Surfaces scopy;
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		scopy = surfaces;
 	}
 
-	for (Surfaces::const_iterator s = scopy.begin(); s != scopy.end(); ++s) {
-		if ((*s)->connection_handler (wp1, name1, wp2, name2, yn)) {
-			ConnectionChange (*s);
+	for (auto const & surface : scopy) {
+		if (surface->connection_handler (wp1, name1, wp2, name2, yn)) {
+			ConnectionChange (surface);
 			break;
 		}
 	}
@@ -2418,7 +2531,7 @@ MackieControlProtocol::has_instrument (std::shared_ptr<Stripable> r) const
 bool
 MackieControlProtocol::is_mapped (std::shared_ptr<Stripable> r) const
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 
 	for (Surfaces::const_iterator s = surfaces.begin(); s != surfaces.end(); ++s) {
 		if ((*s)->stripable_is_mapped (r)) {
@@ -2432,9 +2545,39 @@ MackieControlProtocol::is_mapped (std::shared_ptr<Stripable> r) const
 void
 MackieControlProtocol::stripable_selection_changed ()
 {
+	if (!_device_info.single_fader_follows_selection() && _device_info.follows_selection()) {
+		std::shared_ptr<Stripable> ss = ControlProtocol::first_selected_stripable ();
+		if (ss) {
+			if (!is_mapped (ss)) {
+
+				Sorted sorted = get_sorted_stripables();
+				int32_t n = 0;
+				bool found = false;
+
+				/* find the ordinal for the first selected
+				 * stripable among the currently visible
+				 * stripables. Note: it may not be visible due
+				 * to a subview modes.
+				 */
+
+				for (auto const & s : sorted) {
+					if (s == ss) {
+						found = true;
+						break;
+					}
+					++n;
+				}
+
+				if (found) {
+					switch_banks (n, false);
+				}
+			}
+		}
+	}
+
 	//this function is called after the stripable selection is "stable", so this is the place to check surface selection state
 	{
-		Glib::Threads::Mutex::Lock lm (surfaces_lock);
+		PBD::Mutex::Lock lm (surfaces_lock);
 		for (Surfaces::iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
 			(*si)->update_strip_selection ();
 		}
@@ -2446,7 +2589,7 @@ MackieControlProtocol::stripable_selection_changed ()
 		Sorted sorted = get_sorted_stripables();
 
 		{
-			Glib::Threads::Mutex::Lock lm (surfaces_lock);
+			PBD::Mutex::Lock lm (surfaces_lock);
 			Sorted::iterator r = sorted.begin();
 			for (Surfaces::iterator si = surfaces.begin(); si != surfaces.end(); ++si) {
 				vector<std::shared_ptr<Stripable> > stripables;
@@ -2511,7 +2654,7 @@ MackieControlProtocol::first_selected_stripable () const
 uint32_t
 MackieControlProtocol::global_index (MACKIE_NAMESPACE::Strip& strip)
 {
-	Glib::Threads::Mutex::Lock lm (surfaces_lock);
+	PBD::Mutex::Lock lm (surfaces_lock);
 	return global_index_locked (strip);
 }
 

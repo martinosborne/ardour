@@ -22,7 +22,9 @@
 #include <vector>
 
 #ifdef COMPILER_MSVC
+#ifndef WAF_BUILD
 #include <ardourext/misc.h>
+#endif
 #include <io.h> // Microsoft's nearest equivalent to <unistd.h>
 #endif
 
@@ -420,7 +422,7 @@ PortManager::filter_midi_ports (vector<string>& ports, MidiPortFlags include, Mi
 		return;
 	}
 
-	Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+	PBD::Mutex::Lock lm (_port_info_mutex);
 	fill_midi_port_info_locked ();
 
 	for (vector<string>::iterator si = ports.begin (); si != ports.end ();) {
@@ -903,7 +905,7 @@ PortManager::reestablish_ports ()
 void
 PortManager::set_pretty_names (std::vector<std::string> const& port_names, DataType dt, bool input)
 {
-	Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+	PBD::Mutex::Lock lm (_port_info_mutex);
 	for (std::vector<std::string>::const_iterator p = port_names.begin (); p != port_names.end (); ++p) {
 		if (port_is_mine (*p)) {
 			continue;
@@ -940,8 +942,11 @@ PortManager::reconnect_ports (Session* s)
 	if (s && s->monitor_out() && !s->monitor_out ()->output()->has_ext_connection()) {
 		s->auto_connect_monitor_bus ();
 	}
-	if (s && s->click_io() && !s->click_io ()->has_ext_connection()) {
-		s->auto_connect_io (s->click_io());
+	if (s && s->click_io()) {
+		s->reconnect_click_output ();
+	}
+	if (s) {
+		s->reconnect_ltc_output ();
 	}
 
 
@@ -1498,18 +1503,30 @@ PortManager::port_is_control_only (std::string const& name)
 	/* This is a list of substrings that identify ports related
 	 * to physical MIDI devices that we do not want to expose as
 	 * normal physical ports.
+	 *
+	 * They should match `probe port` of each surface.
+	 *
+	 * Note that these are physical ports, not the corresponding
+	 * Ports that Ardour creates, which are reserved_io_names.
 	 */
 
 	static const char* const control_only_ports[] = {
-		X_("Ableton Push"),
-		X_("FaderPort "),
-		X_("FaderPort8 "),
-		X_("FaderPort16 "),
-		X_("FaderPort2 "),
+		X_("Ableton Push 2"),
+		X_("Launchpad Mini"),
+		X_("Launchpad X"),
+		X_("Launchkey Mini MK4"),
+		X_("Launchkey MK4"),
+		X_("Launchpad Pro MK3"),
+		X_("PreSonus FP16 Port 1"),
+		X_("PreSonus FP8 Port 1"),
+		X_("PreSonus FP2"),
+#if 1 // FIXME - These are unverified to be hardware ports
+		X_("FaderPort"),
 		X_("US-2400 "),
 		X_("Mackie "),
 		X_("MIDI Control "),
 		X_("Console1 "),
+#endif
 	};
 
 	for (size_t n = 0; n < sizeof (control_only_ports) / sizeof (control_only_ports[0]); ++n) {
@@ -1554,7 +1571,7 @@ PortManager::port_is_physical_input_monitor_enable (std::string const& name)
 MidiPortFlags
 PortManager::midi_port_metadata (std::string const& name)
 {
-	Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+	PBD::Mutex::Lock lm (_port_info_mutex);
 	fill_midi_port_info_locked ();
 
 	PortID             pid (_backend, DataType::MIDI, true, name);
@@ -1580,7 +1597,7 @@ PortManager::get_configurable_midi_ports (vector<string>& copy, bool for_input)
 	}
 
 	{
-		Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+		PBD::Mutex::Lock lm (_port_info_mutex);
 		fill_midi_port_info_locked ();
 	}
 
@@ -1602,7 +1619,7 @@ PortManager::get_configurable_midi_ports (vector<string>& copy, bool for_input)
 void
 PortManager::get_midi_selection_ports (vector<string>& copy)
 {
-	Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+	PBD::Mutex::Lock lm (_port_info_mutex);
 	fill_midi_port_info_locked ();
 
 	for (PortInfo::const_iterator x = _port_info.begin (); x != _port_info.end (); ++x) {
@@ -1631,7 +1648,7 @@ PortManager::set_port_pretty_name (string const& port, string const& pretty)
 	{
 		/* backend IsOutput ports = capture = input ports for libardour */
 		PortID                     pid (_backend, _backend->port_data_type (ph), _backend->get_port_flags (ph) & IsOutput, port);
-		Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+		PBD::Mutex::Lock lm (_port_info_mutex);
 		fill_midi_port_info_locked ();
 
 		if (!pretty.empty ()) {
@@ -1663,7 +1680,7 @@ PortManager::add_midi_port_flags (string const& port, MidiPortFlags flags)
 
 	{
 		PortID                     pid (_backend, _backend->port_data_type (ph), _backend->get_port_flags (ph) & IsOutput, port);
-		Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+		PBD::Mutex::Lock lm (_port_info_mutex);
 		fill_midi_port_info_locked ();
 
 		/* Add MIDI port if present */
@@ -1701,7 +1718,7 @@ PortManager::remove_midi_port_flags (string const& port, MidiPortFlags flags)
 
 	{
 		PortID                     pid (_backend, _backend->port_data_type (ph), _backend->get_port_flags (ph) & IsOutput, port);
-		Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+		PBD::Mutex::Lock lm (_port_info_mutex);
 		fill_midi_port_info_locked ();
 		PortInfo::iterator x = _port_info.find (pid);
 
@@ -1752,7 +1769,7 @@ PortManager::save_port_info ()
 	root->set_property ("version", 1);
 
 	{
-		Glib::Threads::Mutex::Lock lm (_port_info_mutex);
+		PBD::Mutex::Lock lm (_port_info_mutex);
 		for (PortInfo::const_iterator i = _port_info.begin (); i != _port_info.end (); ++i) {
 			if (port_is_virtual_piano (i->first.port_name)) {
 				continue;
@@ -1863,8 +1880,9 @@ PortManager::fill_midi_port_info_locked ()
 		}
 
 		MidiPortFlags flags (MidiPortFlags (0));
+		string pn = AudioEngine::instance()->get_hardware_port_name_by_name (*p);
 
-		if (port_is_control_only (*p)) {
+		if (port_is_control_only (pn.empty() ? *p : pn)) {
 			flags = MidiPortControl;
 		} else if (port_is_virtual_piano (*p)) {
 			flags = MidiPortFlags (MidiPortSelection | MidiPortMusic);
@@ -1895,7 +1913,8 @@ PortManager::fill_midi_port_info_locked ()
 
 		MidiPortFlags flags (MidiPortFlags (0));
 
-		if (port_is_control_only (*p)) {
+		string pn = AudioEngine::instance()->get_hardware_port_name_by_name (*p);
+		if (port_is_control_only (pn.empty () ? *p : pn)) {
 			flags = MidiPortControl;
 		}
 

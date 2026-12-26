@@ -110,7 +110,7 @@ PluginInsert::drop_references ()
 	 * controllable, but that runs after ~PluginInsert.
 	 */
 	{
-		Glib::Threads::Mutex::Lock lm (_control_lock);
+		PBD::Mutex::Lock lm (_control_lock);
 		for (Controls::const_iterator li = _controls.begin(); li != _controls.end(); ++li) {
 			std::dynamic_pointer_cast<AutomationControl>(li->second)->drop_references ();
 		}
@@ -696,7 +696,7 @@ PluginInsert::automation_run (samplepos_t start, pframes_t nframes, bool only_ac
 				sampleoffset_t start_off = (start_pos - loop_start) % looplen;
 				start_pos = loop_start + start_off;
 			}
-			samplecnt_t move = std::min ((samplecnt_t)nframes, loop_end - start_pos);
+			samplecnt_t move = std::min (remain, loop_end - start_pos);
 
 			Automatable::automation_run (start_pos, move, only_active);
 			remain -= move;
@@ -962,34 +962,61 @@ PluginInsert::connect_and_run (BufferSet& bufs, samplepos_t start, samplepos_t e
 				/* 2. VST3: events between now and end. */
 				timepos_t start_time (start);
 				timepos_t now (start_time);
-				while (true) {
-					timepos_t end_time (end);
-					Evoral::ControlEvent next_event (end_time, 0.0f);
-					find_next_ac_event (*ci, now, end_time, next_event);
-					if (next_event.when >= end_time) {
-						break;
+				if (start <= end) {
+					while (true) {
+						timepos_t end_time (end);
+						Evoral::ControlEvent next_event (end_time, 0.0f);
+						find_next_ac_event (*ci, now, end_time, next_event);
+						if (next_event.when.samples() + 1 >= end_time.samples()) {
+							break;
+						}
+						now = next_event.when;
+						const float val = c.list()->rt_safe_eval (now, valid);
+						if (valid) {
+							for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
+								(*i)->set_parameter (clist->parameter().id(), val, now.samples() - start);
+							}
+						}
 					}
-					now = next_event.when;
-					const float val = c.list()->rt_safe_eval (now, valid);
-					if (valid) {
-						for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
-							(*i)->set_parameter (clist->parameter().id(), val, now.samples() - start);
+					/* 3. VST3: set value at cycle-end */
+					if (end > start + 1) {
+						val = c.list()->rt_safe_eval (timepos_t (end - 1), valid);
+						if (valid) {
+							for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
+								(*i)->set_parameter (clist->parameter().id(), val, end - 1 - start);
+							}
+						}
+					}
+				} else {
+					while (true) {
+						timepos_t end_time (end);
+						Evoral::ControlEvent next_event (end_time, 0.0f);
+						find_prev_ac_event (*ci, now, end_time, next_event);
+						if (next_event.when.samples() <= end_time.samples() + 1) {
+							break;
+						}
+						now = next_event.when;
+						const float val = c.list()->rt_safe_eval (now, valid);
+						if (valid) {
+							for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
+								(*i)->set_parameter (clist->parameter().id(), val, start - now.samples());
+							}
+						}
+					}
+					/* 3. VST3: set value at cycle-end */
+					if (start > end + 1) {
+						val = c.list()->rt_safe_eval (timepos_t (end + 1), valid);
+						if (valid) {
+							for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
+								(*i)->set_parameter (clist->parameter().id(), val, start - 1 - end);
+							}
 						}
 					}
 				}
-#endif
-#if 1
-				/* 3. VST3: set value at cycle-end */
-				val = c.list()->rt_safe_eval (timepos_t (end), valid);
-				if (valid) {
-					for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
-						(*i)->set_parameter (clist->parameter().id(), val, end - start);
-					}
-				}
-#endif
 			}
 		}
 	}
+#endif
 
 	if (_signal_analysis_collect_nsamples_max > 0) {
 		if (_signal_analysis_collect_nsamples < _signal_analysis_collect_nsamples_max) {
@@ -1331,7 +1358,7 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		_timing_stats.reset ();
 	}
 
-	if (_active != _pending_active && !_pending_active) {
+	if (_active && !_pending_active) {
 		/* deactivate */
 		for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
 			(*i)->deactivate ();
@@ -1358,7 +1385,7 @@ PluginInsert::run (BufferSet& bufs, samplepos_t start_sample, samplepos_t end_sa
 		if (_session.transport_rolling() || _session.bounce_processing()) {
 			automate_and_run (bufs, start_sample, end_sample, speed, nframes);
 		} else {
-			Glib::Threads::Mutex::Lock lm (control_lock(), Glib::Threads::TRY_LOCK);
+			PBD::Mutex::Lock lm (control_lock(), PBD::Mutex::TryLock);
 			connect_and_run (bufs, start_sample, end_sample, speed, nframes, 0, lm.locked());
 		}
 #if defined MIXBUS && defined NDEBUG
@@ -1389,7 +1416,7 @@ PluginInsert::automate_and_run (BufferSet& bufs, samplepos_t start, samplepos_t 
 	Evoral::ControlEvent next_event (timepos_t (Temporal::AudioTime), 0.0f);
 	samplecnt_t offset = 0;
 
-	Glib::Threads::Mutex::Lock lm (control_lock(), Glib::Threads::TRY_LOCK);
+	PBD::Mutex::Lock lm (control_lock(), PBD::Mutex::TryLock);
 
 	if (!lm.locked()) {
 		connect_and_run (bufs, start, end, speed, nframes, offset, false);
@@ -2054,7 +2081,7 @@ PluginInsert::configure_io (ChanCount in, ChanCount out)
 	/* configure plugins */
 	switch (_match.method) {
 	case Split:
-		/* fallthrough */
+		[[fallthrough]];
 	case Hide:
 		if (_plugins.front()->reconfigure_io (natural_input_streams(), ChanCount (), out) == false) {
 			PluginIoReConfigure (); /* EMIT SIGNAL */
@@ -2111,6 +2138,15 @@ PluginInsert::configure_io (ChanCount in, ChanCount out)
 			PluginIoReConfigure (); /* EMIT SIGNAL */
 			_configured = false;
 			return false;
+		}
+
+		/* Exact Match, replicated plugins - eg. VST3s saved in v8.x */
+		uint32_t pc = 0;
+		for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i, ++pc) {
+			if (pc == 0) {
+				continue;
+			}
+			(*i)->reconfigure_io (natural_input_streams (), aux_in, natural_output_streams ());
 		}
 		break;
 	}
@@ -2901,6 +2937,13 @@ PluginInsert::set_owner (SessionObject* o)
 	Processor::set_owner (o);
 	for (Plugins::iterator i = _plugins.begin(); i != _plugins.end(); ++i) {
 		(*i)->set_owner (o);
+	}
+	Route* r = dynamic_cast<Route*> (_owner);
+	PBD::Mutex::Lock lm (_control_lock);
+	if (r && r->is_monitor ()) {
+		for (auto const& i : _controls) {
+			std::dynamic_pointer_cast<AutomationControl>(i.second)->set_flag (Controllable::MonitorControl);
+		}
 	}
 }
 

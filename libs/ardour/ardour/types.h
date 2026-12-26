@@ -43,6 +43,12 @@
 
 #include <inttypes.h>
 
+#if defined _MSC_VER
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include "temporal/bbt_time.h"
 #include "temporal/range.h"
 #include "temporal/superclock.h"
@@ -52,6 +58,7 @@
 
 #include "pbd/id.h"
 #include "pbd/microseconds.h"
+#include "pbd/serializable_list.h"
 
 #include "ardour/chan_count.h"
 #include "ardour/plugin_types.h"
@@ -285,7 +292,8 @@ enum ChannelMode {
 enum ColorMode {
 	MeterColors = 0,
 	ChannelColors,
-	TrackColor
+	TrackColor,
+	PitchColors,
 };
 
 enum SnapPref {
@@ -653,6 +661,7 @@ enum SyncSource {
 	MTC,
 	MIDIClock,
 	LTC,
+	WallClock,
 };
 
 enum TransportRequestSource {
@@ -662,6 +671,7 @@ enum TransportRequestSource {
 	TRS_LTC,
 	TRS_MMC,
 	TRS_UI,
+	TRS_WallClock,
 };
 
 enum TransportRequestType {
@@ -685,7 +695,7 @@ enum SrcQuality {
 	SrcFastest
 };
 
-typedef std::list<samplepos_t> AnalysisFeatureList;
+typedef PBD::SerializableList<samplepos_t> AnalysisFeatureList;
 typedef std::vector<samplepos_t> XrunPositions;
 
 typedef std::list<std::shared_ptr<Route> > RouteList;
@@ -740,12 +750,6 @@ enum PluginGUIBehavior {
 	PluginGUIHide,
 	PluginGUIDestroyAny,
 	PluginGUIDestroyVST,
-};
-
-enum AppleNSGLViewMode {
-	NSGLHiRes,
-	NSGLLoRes,
-	NSGLDisable,
 };
 
 /** A struct used to describe changes to processors in a route.
@@ -915,6 +919,17 @@ enum LocateTransportDisposition {
 	RollIfAppropriate
 };
 
+
+enum KeyEnforcementPolicy {
+ 	NoDraw = 0x1, /* do not show visually as candidate for new notes */
+	NoInsert = 0x2,
+	NoPlay = 0x4,
+	ForceLower = 0x8,
+	ForceHigher = 0x10,
+	ForceNearest = 0x20,
+	ShowKey = 0x40
+};
+
 enum CueBehavior {
 	FollowCues = 0x1,
 	ImplicitlyIgnoreCues = 0x2
@@ -1022,6 +1037,22 @@ enum VST3KnobMode {
 	VST3KnobCircularMode = 0,
 	VST3KnobRelativCircularMode,
 	VST3KnobLinearMode
+};
+
+enum MusicalModeType {
+	AbsolutePitch,
+	PitchClass,
+	RatioSteps,
+	RatioFromRoot,
+	MidiNote,
+};
+
+enum TuningSystem {
+	TwelveTone,
+};
+
+enum SurfaceCallbackType {
+	CreateSession,
 };
 
 } // namespace ARDOUR

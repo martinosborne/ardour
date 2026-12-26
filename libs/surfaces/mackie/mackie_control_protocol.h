@@ -29,7 +29,6 @@
 #include <list>
 #include <set>
 
-#include <sys/time.h>
 #include <pthread.h>
 #define ABSTRACT_UI_EXPORTS
 #include "pbd/abstract_ui.h"
@@ -105,13 +104,20 @@ class MackieControlProtocol
 		Zero,   /* fader controls primary, but doesn't move, vpot controls secondary */
 	};
 
-	MackieControlProtocol(ARDOUR::Session &, const char* name);
+	/* Loads device info and profiles once per module lifetime, called when
+	   we retrieve the descriptor.
+	*/
+	static void init ();
+
+	MackieControlProtocol(ARDOUR::Session &, ARDOUR::CPDeviceIdentifier const & device);
 	virtual ~MackieControlProtocol();
 
-	static MackieControlProtocol* instance() { return _instance; }
+	void maybe_auto_connect ();
 
-	const MACKIE_NAMESPACE::DeviceInfo& device_info() const { return _device_info; }
+	MACKIE_NAMESPACE::DeviceInfo& device_info() { return _device_info; }
 	MACKIE_NAMESPACE::DeviceProfile& device_profile() { return _device_profile; }
+	static std::vector<ARDOUR::CPDeviceIdentifier> enumerate();
+	static std::vector<ARDOUR::CPDeviceIdentifier> detected();
 
 	PBD::Signal<void()> DeviceChanged;
 	PBD::Signal<void(std::shared_ptr<MACKIE_NAMESPACE::Surface> )> ConnectionChange;
@@ -157,7 +163,7 @@ class MackieControlProtocol
 	   support for the protocol is not optional.
 	*/
 
-	mutable Glib::Threads::Mutex surfaces_lock;
+	mutable PBD::Mutex surfaces_lock;
 	typedef std::list<std::shared_ptr<MACKIE_NAMESPACE::Surface> > Surfaces;
 	Surfaces surfaces;
 
@@ -289,12 +295,10 @@ class MackieControlProtocol
 
 	typedef std::map<MACKIE_NAMESPACE::Button::ID,ButtonHandlers> ButtonMap;
 
-	static MackieControlProtocol* _instance;
-
 	bool profile_exists (std::string const&) const;
 
-	MACKIE_NAMESPACE::DeviceInfo       _device_info;
-	MACKIE_NAMESPACE::DeviceProfile    _device_profile;
+	static MACKIE_NAMESPACE::DeviceInfo       _device_info;
+	static MACKIE_NAMESPACE::DeviceProfile    _device_profile;
 	sigc::connection          periodic_connection;
 	sigc::connection          redisplay_connection;
 	sigc::connection          hui_connection;

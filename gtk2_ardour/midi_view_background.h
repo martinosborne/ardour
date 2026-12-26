@@ -37,11 +37,18 @@
 
 namespace ARDOUR {
 	class InstrumentInfo;
+	class MidiTrack;
 }
 
 namespace ArdourCanvas {
 	class Item;
 	class RectSet;
+}
+
+namespace Gtk {
+	class Menu;
+	class MenuItem;
+	class CheckMenuItem;
 }
 
 class EditingContext;
@@ -79,6 +86,8 @@ class MidiViewBackground : public virtual ViewBackground
 		UserRange
 	};
 
+	virtual std::shared_ptr<ARDOUR::MidiTrack> midi_track() const = 0;
+
 	ARDOUR::NoteMode  note_mode() const { return _note_mode; }
 	void set_note_mode (ARDOUR::NoteMode nm);
 	sigc::signal<void> NoteModeChanged;
@@ -94,29 +103,21 @@ class MidiViewBackground : public virtual ViewBackground
 
 	void maybe_extend_note_range (uint8_t note_num);
 
-	int note_height() const {
-		return (int) ceil ((double) contents_height() / contents_note_range());
-	}
-
-	int note_to_y (uint8_t note) const {
-		return (highest_note() - note) * note_height();
-	}
-
+	double note_height() const;
+	int note_to_y (uint8_t note) const;
 	uint8_t y_to_note (int y) const;
+	bool note_visible(uint8_t note) const;
 
 	uint8_t contents_note_range() const {
-		return highest_note() - lowest_note();
+		return highest_note() - lowest_note() + 1;
 	}
 
 	sigc::signal<void> NoteRangeChanged;
 
-	enum RangeCanMove {
-		CanMoveTop = 0x1,
-		CanMoveBottom = 0x2
-	};
+	bool apply_note_range (uint8_t lowest, uint8_t highest, bool to_children);
+	bool maybe_apply_note_range (uint8_t lowest, uint8_t highest, bool to_children);
 
-	bool apply_note_range (uint8_t lowest, uint8_t highest, bool to_children, RangeCanMove = RangeCanMove (CanMoveTop|CanMoveBottom));
-	bool maybe_apply_note_range (uint8_t lowest, uint8_t highest, bool to_children, RangeCanMove = RangeCanMove (CanMoveTop|CanMoveBottom));
+	bool scroll (GdkEventScroll* ev);
 
 	/** @return y position, or -1 if hidden */
 	virtual int y_position () const { return 0; }
@@ -130,7 +131,7 @@ class MidiViewBackground : public virtual ViewBackground
 
 	virtual ARDOUR::InstrumentInfo* instrument_info() const = 0;
 
-	void get_note_positions (std::vector<int>& numbers, std::vector<int>& pos, std::vector<int>& heights) const;
+	void get_note_positions (std::vector<int>& numbers, std::vector<double>& pos, std::vector<double>& heights) const;
 
 	EditingContext& editing_context() const { return _editing_context; }
 
@@ -139,6 +140,13 @@ class MidiViewBackground : public virtual ViewBackground
 	bool update_data_note_range (uint8_t min, uint8_t max);
 	uint8_t highest_data_note() const { return _data_note_max; }
 	uint8_t lowest_data_note() const { return _data_note_min; }
+
+	Gtk::Menu* build_key_enforcement_menu ();
+	void toggle_key_enforcement_policy (ARDOUR::KeyEnforcementPolicy kepb, Gtk::CheckMenuItem* item);
+	void setup_note_lines();
+
+	void connect_property_changes ();
+	void disconnect_property_changes ();
 
   protected:
 	EditingContext&           _editing_context;
@@ -153,16 +161,18 @@ class MidiViewBackground : public virtual ViewBackground
 	ARDOUR::ColorMode         _color_mode;
 	VisibleNoteRange          _visibility_note_range;
 	bool                       note_range_set;
+	Gtk::MenuItem*             kep_menu_hack;
+	PBD::ScopedConnection      track_property_connection;
 
 	void color_handler ();
 	void parameter_changed (std::string const &);
 	void note_range_adjustment_changed();
-	void setup_note_lines();
 	void update_contents_height ();
 	virtual void apply_note_range_to_children () = 0;
 	virtual bool updates_suspended() const { return false; }
 
 	void sync_data_and_visual_range ();
+	void property_change (PBD::PropertyChange const &);
 };
 
 

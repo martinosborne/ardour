@@ -53,15 +53,16 @@ namespace ArdourCanvas {
 PianoRollHeader::PianoRollHeader (Item* parent, MidiViewBackground& bg)
 	: Rectangle (parent)
 	, PianoRollHeaderBase (bg)
+	, _force_show_scroomer (false)
 {
 	Event.connect (sigc::mem_fun (*this, &PianoRollHeader::event_handler));
 
 	alloc_layouts (_canvas->get_pango_context());
 
-	/* draw vertical lines on both sides of the rectangle */
+	/* draw vertical lines on the right side of the rectangle */
 	set_fill (false);
 	set_outline_color (0x000000ff); /* XXX theme me */
-	set_outline_what (Rectangle::What (Rectangle::LEFT|Rectangle::RIGHT));
+	set_outline_what (Rectangle::What (Rectangle::RIGHT));
 
 	_midi_context.HeightChanged.connect (height_connection, MISSING_INVALIDATOR, std::bind (&PianoRollHeader::resize, this), gui_context());
 	resize ();
@@ -96,7 +97,7 @@ PianoRollHeader::size_request (double& w, double& h) const
 	h = _midi_context.contents_height();
 
 	if (show_scroomer()) {
-		_scroomer_size = 60.f * UIConfiguration::instance().get_ui_scale();
+		_scroomer_size = 120.f * UIConfiguration::instance().get_ui_scale();
 	} else {
 		_scroomer_size = kbd_width * UIConfiguration::instance().get_ui_scale();
 	}
@@ -207,12 +208,22 @@ PianoRollHeader::cursor_window()
 std::shared_ptr<ARDOUR::MidiTrack>
 PianoRollHeader::midi_track()
 {
-	if (_view) {
-		return _view->midi_track ();
-	}
-
-	return nullptr;
+	return _midi_context.midi_track();
 }
 
+bool
+PianoRollHeader::show_scroomer () const
+{
+	return _force_show_scroomer || PianoRollHeaderBase::show_scroomer ();
+}
+
+void
+PianoRollHeader::set_force_show_scroomer (bool s)
+{
+	if (s != _force_show_scroomer) {
+		_force_show_scroomer = s;
+		resize ();
+	}
+}
 
 } // namespace

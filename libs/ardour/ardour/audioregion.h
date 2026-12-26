@@ -109,11 +109,18 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 	std::shared_ptr<AutomationList> inverse_fade_out()  { return _inverse_fade_out.val (); }
 	std::shared_ptr<AutomationList> envelope() { return _envelope.val (); }
 
+	Evoral::ControlList& waveform_envelope () { return _waveform_envelope; }
+	uint64_t envelope_timestamp () { return _envelope_timestamp; }
+	void set_waveform_envelope_enabled (bool state);
+
 	Temporal::Range body_range () const;
 
 	virtual samplecnt_t read_peaks (PeakData *buf, samplecnt_t npeaks,
 	                                samplecnt_t offset, samplecnt_t cnt,
 	                                uint32_t chan_n=0, double samples_per_pixel = 1.0) const;
+
+	void read_waveform_envelope (gain_t *buf, samplecnt_t npoints,
+	                             samplecnt_t offset, samplecnt_t cnt) const;
 
 	/* AudioReadable interface */
 
@@ -167,6 +174,8 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 	void set_default_envelope ();
 
 	void set_fade_before_fx (bool yn);
+
+	void move_automation_to_new_start ();
 
 	int separate_by_channel (std::vector<std::shared_ptr<Region> >&) const;
 
@@ -264,6 +273,16 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 	uint32_t               _fade_in_suspended;
 	uint32_t               _fade_out_suspended;
 
+	/* waveform_envelope is a copy of _envelope's ControlList:
+	 * when drawing waveforms it is faster to use this instead of
+	 * waiting for a read lock on the region that might be held by the butler
+	 * (especially if the read cache duration is high)
+	 */
+	mutable Evoral::ControlList _waveform_envelope;
+	uint64_t                    _envelope_timestamp;
+	bool                        _waveform_envelope_enabled;
+	mutable PBD::Mutex          _waveform_lock;
+
 	std::shared_ptr<ARDOUR::Region> get_single_other_xfade_region (bool start) const;
 
 	void apply_region_fx (BufferSet&, samplepos_t, samplepos_t, samplecnt_t);
@@ -274,8 +293,8 @@ class LIBARDOUR_API AudioRegion : public Region, public AudioReadable
 	pframes_t           _fx_block_size;
 	mutable bool        _fx_latent_read;
 
-	mutable Glib::Threads::Mutex _read_lock;
-	mutable Glib::Threads::Mutex _cache_lock;
+	mutable PBD::Mutex _read_lock;
+	mutable PBD::Mutex _cache_lock;
 	mutable BufferSet            _readcache;
 	mutable samplepos_t          _cache_start;
 	mutable samplepos_t          _cache_end;

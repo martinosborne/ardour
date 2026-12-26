@@ -178,8 +178,10 @@ ARDOUR_UI::setup_transport ()
 	trigger_page_visibility_button.set_related_action (ActionManager::get_action (X_("Common"), X_("change-trigger-visibility")));
 
 	/* connect signals */
-	ARDOUR_UI::Clock.connect (sigc::bind (sigc::mem_fun (primary_clock, &MainClock::set), false, false));
-	ARDOUR_UI::Clock.connect (sigc::bind (sigc::mem_fun (secondary_clock, &MainClock::set), false, false));
+	ARDOUR_UI::Clock.connect (sigc::bind (sigc::mem_fun (*primary_clock, &MainClock::set), false, false));
+	ARDOUR_UI::Clock.connect (sigc::bind (sigc::mem_fun (*secondary_clock, &MainClock::set), false, false));
+
+	big_clock->ValueChanged.connect ([&]() {if (_session) {_session->request_locate (big_clock->last_when ().samples());}});
 
 	editor_visibility_button.signal_drag_failed().connect (sigc::bind (sigc::ptr_fun (drag_failed), editor));
 	mixer_visibility_button.signal_drag_failed().connect (sigc::bind (sigc::ptr_fun (drag_failed), mixer));
@@ -369,13 +371,6 @@ ARDOUR_UI::click_button_clicked (GdkEventButton* ev)
 	show_tabbable (rc_option_editor);
 	rc_option_editor->set_current_page (_("Metronome"));
 	return true;
-}
-
-void
-ARDOUR_UI::toggle_follow_edits ()
-{
-	RefPtr<ToggleAction> tact = ActionManager::get_toggle_action (X_("Transport"), X_("ToggleFollowEdits"));
-	UIConfiguration::instance().set_follow_edits (tact->get_active ());
 }
 
 void

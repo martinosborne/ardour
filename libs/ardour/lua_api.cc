@@ -133,7 +133,7 @@ ARDOUR::LuaAPI::new_send (Session* s, std::shared_ptr<Route> r, std::shared_ptr<
 	ChanCount outs = before ? before->input_streams () : r->n_outputs();
 
 	try {
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance ()->process_lock ());
+		PBD::Mutex::Lock lm (AudioEngine::instance ()->process_lock ());
 		send->output()->ensure_io (outs, false);
 	} catch (AudioEngine::PortRegistrationFailure& err) {
 		error << string_compose (_("Cannot set up new send: %1"), err.what ()) << endmsg;
@@ -963,9 +963,9 @@ LuaTableRef::set (lua_State* L)
 					}
 					// invalid userdata -- fall through
 				}
-				/* fallthrough */
+				[[fallthrough]];
 			case LUA_TFUNCTION: // no support -- we could... string.format("%q", string.dump(value, true))
-				/* fallthrough */
+				[[fallthrough]];
 			case LUA_TTABLE: // no nested tables, sorry.
 			case LUA_TNIL:
 			default:

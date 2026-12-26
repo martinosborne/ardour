@@ -750,7 +750,7 @@ ProcessorEntry::set_control_state (XMLNode const * node)
 		(*i)->set_state (node);
 	}
 
-	if (_plugin_display) {
+	if (node && _plugin_display) {
 		XMLNode* n = GUIObjectState::get_node (node, X_("InlineDisplay"));
 		if (!n) return;
 
@@ -1224,7 +1224,7 @@ ProcessorEntry::Control::add_state (XMLNode* node) const
 void
 ProcessorEntry::Control::set_state (XMLNode const * node)
 {
-	XMLNode* n = GUIObjectState::get_node (node, state_id ());
+	XMLNode* n = node ? GUIObjectState::get_node (node, state_id ()) : NULL;
 	if (n) {
 		bool visible;
 		if (n->get_property (X_("visible"), visible)) {
@@ -1934,6 +1934,7 @@ static std::list<Gtk::TargetEntry> drop_targets()
 	tmp.push_back (Gtk::TargetEntry ("x-ardour/processor", Gtk::TARGET_SAME_APP)); // from processor-box to processor-box
 	tmp.push_back (Gtk::TargetEntry ("x-ardour/plugin.info", Gtk::TARGET_SAME_APP)); // from plugin-manager
 	tmp.push_back (Gtk::TargetEntry ("x-ardour/plugin.favorite", Gtk::TARGET_SAME_APP)); // from sidebar
+	tmp.push_back (Gtk::TargetEntry ("x-ardour/route.template", Gtk::TARGET_SAME_APP)); // from sidebar
 	return tmp;
 }
 
@@ -2139,6 +2140,23 @@ ProcessorBox::_drop_plugin (Gtk::SelectionData const &data, Route::ProcessorList
 }
 
 void
+ProcessorBox::_drop_strip_template (Gtk::SelectionData const &data)
+{
+	std::string path = data.get_data_as_string ();
+	XMLTree tree;
+	if (!tree.read (path)) {
+		error << string_compose (_("Could not understand state file \"%1\""), path) << endmsg;
+		return;
+	}
+	if (tree.root()->name() != X_("Route") ) {
+		error << string_compose (_("Invalid route template file \"%1\""), path) << endmsg;
+		return;
+	}
+
+	_route->import_state (*tree.root(), false);
+}
+
+void
 ProcessorBox::plugin_drop (Gtk::SelectionData const &data, ProcessorEntry* position, Glib::RefPtr<Gdk::DragContext> const & context)
 {
 	if (!_session) {
@@ -2153,6 +2171,10 @@ ProcessorBox::plugin_drop (Gtk::SelectionData const &data, ProcessorEntry* posit
 	}
 	else if (data.get_target() == "x-ardour/plugin.favorite") {
 		_drop_plugin_preset (data, pl);
+	}
+	else if (data.get_target() == "x-ardour/route.template") {
+		_drop_strip_template (data);
+		return;
 	}
 	else {
 		return;
@@ -2826,10 +2848,17 @@ ProcessorBox::use_plugins (const SelectedPlugins& plugins)
 
 		Route::ProcessorStreams err_streams;
 
-		if (_route->add_processor_by_index (processor, _placement, &err_streams, Config->get_new_plugins_active ())) {
-			weird_plugin_dialog (**p, err_streams);
-			return true;
+		int rv =_route->add_processor_by_index (processor, _placement, &err_streams, Config->get_new_plugins_active ());
+
+		if (rv == -1) {
+			MessageDialog am (_("Cannot add plugin while recording"));
+			am.run ();
 			// XXX SHAREDPTR delete plugin here .. do we even need to care?
+			return true;
+		} else if (rv != 0) {
+			weird_plugin_dialog (**p, err_streams);
+			// XXX SHAREDPTR delete plugin here .. do we even need to care?
+			return true;
 		} else if (plugins.size() == 1 && UIConfiguration::instance().get_open_gui_after_adding_plugin()) {
 			if (processor->what_can_be_automated ().size () == 0) {
 				; /* plugin without controls, don't show ui */
@@ -2932,7 +2961,7 @@ ProcessorBox::choose_send ()
 
 	/* XXX need processor lock on route */
 	try {
-		Glib::Threads::Mutex::Lock lm (AudioEngine::instance()->process_lock());
+		PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock());
 		send->output()->ensure_io (outs, false);
 	} catch (AudioEngine::PortRegistrationFailure& err) {
 		error << string_compose (_("Cannot set up new send: %1"), err.what()) << endmsg;
@@ -3198,11 +3227,9 @@ ProcessorBox::add_processor_to_display (std::weak_ptr<Processor> p)
 	}
 
 	/* Set up this entry's state from the GUIObjectState */
-	XMLNode* proc = entry_gui_object_state (e);
-	if (proc) {
-		e->set_control_state (proc);
-		update_gui_object_state (e); /* save updated state (InlineControl) */
-	}
+	XMLNode* proc = entry_gui_object_state (e); // may be NULL
+	e->set_control_state (proc); /* apply InlineControl */
+	update_gui_object_state (e); /* save updated state (InlineControl) */
 
 	if (plugin_insert
 #ifdef MIXBUS

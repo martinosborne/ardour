@@ -48,6 +48,8 @@ WaveViewProperties::WaveViewProperties (std::shared_ptr<ARDOUR::AudioRegion> reg
     , shape (WaveView::global_shape())
     , gradient_depth (WaveView::global_gradient_depth ())
     , start_shift (0.0) // currently unused
+    , envelope_active (region->envelope_active ())
+    , envelope_timestamp (region->envelope_timestamp ())
     , sample_start (0)
     , sample_end (0)
 {
@@ -299,7 +301,7 @@ WaveViewThreads::enqueue_draw_request (std::shared_ptr<WaveViewDrawRequest>& req
 void
 WaveViewThreads::_enqueue_draw_request (std::shared_ptr<WaveViewDrawRequest>& request)
 {
-	Glib::Threads::Mutex::Lock lm (_queue_mutex);
+	PBD::Mutex::Lock lm (_queue_mutex);
 	_queue.push_back (request);
 	/* wake one (random) thread */
 	_cond.signal ();
@@ -363,7 +365,7 @@ WaveViewThreads::stop_threads ()
 	assert (_threads.size());
 
 	{
-		Glib::Threads::Mutex::Lock lm (_queue_mutex);
+		PBD::Mutex::Lock lm (_queue_mutex);
 		_quit = true;
 		_cond.broadcast ();
 	}

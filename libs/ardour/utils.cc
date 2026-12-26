@@ -37,7 +37,6 @@
 #include <cstring>
 #include <cerrno>
 #include <iostream>
-#include <sys/time.h>
 #include <errno.h>
 #include <fcntl.h>
 
@@ -777,7 +776,12 @@ ARDOUR::compute_sha1_of_file (std::string path)
 	Sha1Digest s;
 	sha1_init (&s);
 
-	while ((n_read = ::read(fd, buf, sizeof(buf))) > 0) {
+#ifdef COMPILER_MSVC
+	while ((n_read = ::_read(fd, buf, sizeof(buf))) > 0)
+#else
+	while ((n_read = ::read(fd, buf, sizeof(buf))) > 0)
+#endif
+	{
 		sha1_write (&s, (const uint8_t*) buf, n_read);
 	}
 
@@ -786,7 +790,7 @@ ARDOUR::compute_sha1_of_file (std::string path)
 }
 
 bool
-ARDOUR::estimate_audio_tempo_region (std::shared_ptr<Region> region, Sample* data, samplecnt_t data_length, samplecnt_t sample_rate, double& qpm, Temporal::Meter& meter, double& beatcount)
+ARDOUR::estimate_audio_tempo_region (std::shared_ptr<Region> region, Sample const * data, samplecnt_t data_length, samplecnt_t sample_rate, double& qpm, Temporal::Meter& meter, double& beatcount)
 {
 	assert (region->source());
 
@@ -806,7 +810,7 @@ ARDOUR::estimate_audio_tempo_region (std::shared_ptr<Region> region, Sample* dat
 }
 
 bool
-ARDOUR::estimate_audio_tempo_source (TimelineRange const & range, std::shared_ptr<Source> source, Sample* data, samplecnt_t data_length, samplecnt_t sample_rate, double& qpm, Temporal::Meter& meter, double& beatcount)
+ARDOUR::estimate_audio_tempo_source (TimelineRange const & range, std::shared_ptr<Source> source, Sample const * data, samplecnt_t data_length, samplecnt_t sample_rate, double& qpm, Temporal::Meter& meter, double& beatcount)
 {
 	using namespace Temporal;
 	TempoMap::SharedPtr tm (TempoMap::use());

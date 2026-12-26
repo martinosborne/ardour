@@ -20,7 +20,10 @@
 #define __ardour_push2_canvas_h__
 
 #include <cairomm/refptr.h>
-#include <glibmm/threads.h>
+
+#if defined COMPILER_MSVC && defined WAF_BUILD
+#define NOMINMAX
+#endif
 
 #include "canvas/canvas.h"
 

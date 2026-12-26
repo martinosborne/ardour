@@ -53,6 +53,10 @@
 #include <windows.h> // for LARGE_INTEGER
 #endif
 
+#ifdef COMPILER_MSVC
+#include <io.h>
+#endif
+
 #ifdef HAVE_FFTW35F
 #include <fftw3.h>
 #endif
@@ -166,7 +170,7 @@ std::map<std::string, bool> ARDOUR::reserved_io_names;
 
 float ARDOUR::ui_scale_factor = 1.0;
 
-Glib::Threads::Mutex ARDOUR::fft_planner_lock;
+PBD::Mutex ARDOUR::fft_planner_lock;
 
 static bool have_old_configuration_files = false;
 static bool running_from_gui             = false;
@@ -655,6 +659,7 @@ ARDOUR::init (bool try_optimization, const char* localedir, bool with_gui)
 	PresentationInfo::make_property_quarks ();
 	TransportMaster::make_property_quarks ();
 	Trigger::make_property_quarks ();
+	ScaleProvider::make_property_quarks ();
 
 	/* this is a useful ready to use PropertyChange that many
 	   things need to check. This avoids having to compose
@@ -1041,6 +1046,7 @@ ARDOUR::get_available_sync_options ()
 	ret.push_back (MTC);
 	ret.push_back (MIDIClock);
 	ret.push_back (LTC);
+	ret.push_back (WallClock);
 
 	return ret;
 }
@@ -1147,3 +1153,8 @@ ARDOUR::AnyTime::str() const
 	return ss.str ();
 }
 
+void
+ARDOUR::surface_callback (bool only_once, SurfaceCallbackType type, void* arg)
+{
+	ControlProtocolManager::instance().do_surface_callback (only_once, type, arg);
+}

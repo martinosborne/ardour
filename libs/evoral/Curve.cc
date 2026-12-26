@@ -27,8 +27,6 @@
 #include <cmath>
 #include <vector>
 
-#include <glibmm/threads.h>
-
 #include "pbd/control_math.h"
 
 #include "evoral/Curve.h"
@@ -182,7 +180,7 @@ Curve::solve () const
 bool
 Curve::rt_safe_get_vector (Temporal::timepos_t const & x0, Temporal::timepos_t const & x1, float *vec, int32_t veclen) const
 {
-	Glib::Threads::RWLock::ReaderLock lm(_list.lock(), Glib::Threads::TRY_LOCK);
+	PBD::RWLock::ReaderLock lm (_list.lock(), PBD::RWLock::TryLock);
 
 	if (!lm.locked()) {
 		return false;
@@ -195,7 +193,7 @@ Curve::rt_safe_get_vector (Temporal::timepos_t const & x0, Temporal::timepos_t c
 void
 Curve::get_vector (Temporal::timepos_t const & x0, Temporal::timepos_t const & x1, float *vec, int32_t veclen) const
 {
-	Glib::Threads::RWLock::ReaderLock lm(_list.lock());
+	PBD::RWLock::ReaderLock lm (_list.lock());
 	_get_vector (x0, x1, vec, veclen);
 }
 
@@ -336,7 +334,7 @@ Curve::_get_vector (Temporal::timepos_t x0, Temporal::timepos_t x1, float *vec, 
 					assert (0);
 				case ControlList::Curved:
 					/* no 2 point spline */
-					/* fallthrough */
+					[[fallthrough]];
 				default: // Linear:
 					for (int i = 0; i < veclen; ++i) {
 						vec[i] = (lx * (m_num / m_den) + m_num * i * dx_num / (m_den * dx_den)) + c;
@@ -357,7 +355,7 @@ Curve::_get_vector (Temporal::timepos_t x0, Temporal::timepos_t x1, float *vec, 
 					assert (0);
 				case ControlList::Curved:
 					/* no 2 point spline */
-					/* fallthrough */
+					[[fallthrough]];
 				default: // Linear:
 					vec[0] = interpolate_linear (lval, uval, fraction);
 					break;
@@ -474,7 +472,7 @@ Curve::multipoint_eval (Temporal::timepos_t const & x) const
 					double xv2 = xv * xv;
 					return ev->coeff[0] + (ev->coeff[1] * xv) + (ev->coeff[2] * xv2) + (ev->coeff[3] * xv2 * xv);
 				}
-				/* fallthrough */
+				[[fallthrough]];
 			case ControlList::Linear:
 				return before->value + (vdelta * (tdelta / trange));
 		}

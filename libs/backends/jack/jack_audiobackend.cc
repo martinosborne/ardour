@@ -29,6 +29,7 @@
 
 #include "ardour/audioengine.h"
 #include "ardour/debug.h"
+#include "ardour/midi_port.h"
 #include "ardour/session.h"
 #include "ardour/types.h"
 
@@ -47,8 +48,8 @@ using std::vector;
 
 #define GET_PRIVATE_JACK_POINTER(localvar)  jack_client_t* localvar = _jack_connection->jack(); if (!(localvar)) { return; }
 #define GET_PRIVATE_JACK_POINTER_RET(localvar,r) jack_client_t* localvar = _jack_connection->jack(); if (!(localvar)) { return r; }
-// #define JACK_SERVER_CALL(expr) { std::cerr << "JACK SERVER CALL: " << DEBUG_THREAD_SELF << '/' << pthread_name() << ' ' << #expr << std::endl; Glib::Threads::Mutex::Lock lm (server_call_mutex); expr; }
-#define JACK_SERVER_CALL(expr) { Glib::Threads::Mutex::Lock lm (server_call_mutex); expr; }
+// #define JACK_SERVER_CALL(expr) { std::cerr << "JACK SERVER CALL: " << DEBUG_THREAD_SELF << '/' << pthread_name() << ' ' << #expr << std::endl; PBD::Mutex::Lock lm (server_call_mutex); expr; }
+#define JACK_SERVER_CALL(expr) { PBD::Mutex::Lock lm (server_call_mutex); expr; }
 
 JACKAudioBackend::JACKAudioBackend (AudioEngine& e, AudioBackendInfo& info, std::shared_ptr<JackConnection> jc)
 	: AudioBackend (e, info)
@@ -70,6 +71,16 @@ JACKAudioBackend::JACKAudioBackend (AudioEngine& e, AudioBackendInfo& info, std:
 {
 	_jack_connection->Connected.connect_same_thread (jack_connection_connection, std::bind (&JACKAudioBackend::when_connected_to_jack, this));
 	_jack_connection->Disconnected.connect_same_thread (disconnect_connection, std::bind (&JACKAudioBackend::disconnected, this, _1));
+
+	/* The Linux startup script detects early versions of Pipewire and sets
+	 * an environment variable if this indicates that we may be dealing
+	 * with its broken MIDI implementation. On non-JACK backends and
+	 * platforms, this will have no effect.
+	 */
+
+	if (g_getenv ("PIPEWIRE_MIDI_BROKEN")) {
+		MidiPort::sysex_midi_io_may_be_broken = true;
+	}
 }
 
 JACKAudioBackend::~JACKAudioBackend()
@@ -501,7 +512,7 @@ JACKAudioBackend::_start (bool for_latency_measurement)
 		return -1;
 	}
 
-	if (!jack_port_type_get_buffer_size) {
+	if (jack_port_type_get_buffer_size == nullptr) {
 		warning << _("This version of JACK is old - you should upgrade to a newer version that supports jack_port_type_get_buffer_size()") << endmsg;
 	}
 
@@ -685,7 +696,7 @@ JACKAudioBackend::set_jack_callbacks ()
 	}
 #endif
 
-        if (jack_set_latency_callback) {
+        if (jack_set_latency_callback != nullptr) {
 	        JACK_SERVER_CALL (jack_set_latency_callback (_priv_jack, _latency_callback, this));
         }
 
@@ -846,7 +857,7 @@ JACKAudioBackend::join_process_threads ()
 bool
 JACKAudioBackend::in_process_thread ()
 {
-#if defined COMPILER_MINGW && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
+#if (defined COMPILER_MINGW || (defined COMPILER_MSVC && defined WAF_BUILD)) && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
 	if (_main_thread == GetCurrentThread()) {
 		return true;
 	}
@@ -858,7 +869,7 @@ JACKAudioBackend::in_process_thread ()
 
 	for (auto & thread : _jack_threads) {
 
-#if defined COMPILER_MINGW && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
+#if (defined COMPILER_MINGW || (defined COMPILER_MSVC && defined WAF_BUILD)) && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
 		if (thread == GetCurrentThread()) {
 			return true;
 		}
@@ -909,7 +920,7 @@ JACKAudioBackend::process_thread ()
         /* JACK doesn't do this for us when we use the wait API
          */
 
-#if defined COMPILER_MINGW && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
+#if (defined COMPILER_MINGW || (defined COMPILER_MSVC && defined WAF_BUILD)) && (!defined __PTW32_VERSION || defined __jack_systemdeps_h__)
 	_main_thread = GetCurrentThread();
 #else
 	_main_thread = pthread_self ();
@@ -976,7 +987,7 @@ JACKAudioBackend::jack_bufsize_callback (pframes_t nframes)
 
 	_current_buffer_size = nframes;
 
-        if (jack_port_type_get_buffer_size) {
+        if (jack_port_type_get_buffer_size != nullptr) {
                 _raw_buffer_sizes[DataType::AUDIO] = jack_port_type_get_buffer_size (_priv_jack, JACK_DEFAULT_AUDIO_TYPE);
                 _raw_buffer_sizes[DataType::MIDI] = jack_port_type_get_buffer_size (_priv_jack, JACK_DEFAULT_MIDI_TYPE);
         } else {
